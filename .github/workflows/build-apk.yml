@@ -150,6 +150,12 @@ jobs:
                   ).replace(
                       '"install", "-U", "pip", "wheel",',
                       '"install", "pip==25.2", "wheel",',
+                  ).replace(
+                      'host_recipe = Recipe.get_recipe("hostpython3", ctx)',
+                      'host_recipe = None  # patched: use system pip, avoid broken Python 3.14 venv',
+                  ).replace(
+                      "host_recipe = Recipe.get_recipe('hostpython3', ctx)",
+                      'host_recipe = None  # patched: use system pip, avoid broken Python 3.14 venv',
                   )
                   if new != src:
                       with open(path, 'w', encoding='utf-8') as f:
