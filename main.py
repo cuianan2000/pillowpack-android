@@ -1,0 +1,640 @@
+# -*- coding: utf-8 -*-
+"""
+枕包尺寸计算 - 安卓版主程序
+技术栈: Kivy (UI) + reportlab (PDF) + calculator (计算)
+
+运行 (Windows 开发调试):
+    python main.py
+打包 (需 WSL + Buildozer):
+    buildozer android debug
+"""
+import os
+import sys
+import traceback
+from datetime import datetime
+
+# ========== 路径设置 ==========
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ========== Kivy 环境 (必须在 import kivy 之前) ==========
+os.environ["KIVY_HOME"] = os.path.join(BASE_DIR, ".kivy_home")
+os.makedirs(os.environ["KIVY_HOME"], exist_ok=True)
+
+from kivy.config import Config
+Config.set("kivy", "log_enable", "0")
+Config.set("kivy", "keyboard_mode", "system")   # 系统输入法(中文候选字)
+Config.set("graphics", "width", "420")
+Config.set("graphics", "height", "760")
+Config.set("graphics", "resizable", "1")
+
+# ========== 注册中文字体 ==========
+# 用 LabelBase.register 注册字体名, 比直接把路径赋给 font_name 更可靠,
+# 尤其是 Popup/Spinner 内部动态创建的控件 —— 它们都能通过统一字体名取到中文字形。
+from kivy.core.text import LabelBase
+_FONT_CANDIDATES = [
+    os.path.join(BASE_DIR, "fonts", "simhei.ttf"),
+    os.path.join(BASE_DIR, "fonts", "NotoSansCJK-Regular.ttc"),
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+]
+_FONT_PATH = next((f for f in _FONT_CANDIDATES if os.path.isfile(f)), None)
+CHINESE_FONT = "Roboto"
+if _FONT_PATH:
+    try:
+        LabelBase.register(name="ChineseFont", fn_regular=_FONT_PATH)
+        CHINESE_FONT = "ChineseFont"
+    except Exception as e:
+        print("[字体] 注册失败, 回退 Roboto:", e)
+
+# 兜底: 给所有原生控件默认字体打补丁, 保证内部控件(弹窗标题/Spinner选项)也用中文字体
+from kivy.uix.label import Label as _OrigLabel
+from kivy.uix.button import Button as _OrigButton
+from kivy.uix.textinput import TextInput as _OrigTextInput
+from kivy.uix.spinner import Spinner as _OrigSpinner
+
+def _patch_font(cls, font_name):
+    orig_init = cls.__init__
+    def new_init(self, **kwargs):
+        kwargs.setdefault("font_name", font_name)
+        orig_init(self, **kwargs)
+    cls.__init__ = new_init
+
+for _c in (_OrigLabel, _OrigButton, _OrigTextInput, _OrigSpinner):
+    _patch_font(_c, CHINESE_FONT)
+
+from kivy.app import App
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.textinput import TextInput
+from kivy.uix.spinner import Spinner
+from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.popup import Popup
+from kivy.uix.widget import Widget
+from kivy.graphics import Color, Rectangle
+from kivy.metrics import dp
+from kivy.clock import Clock
+from kivy.core.window import Window
+
+from calculator import Calculator, InputParams, DEFAULT_FORMULAS, DEFAULT_TOLERANCE, DEFAULT_STYLES
+from calculator import DEFAULT_REMARK, FORMULA_ORDER
+from config import load_config, save_config, default_config
+from drawing import draw_drawing
+
+OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ========== 配色 ==========
+C_BG       = (0.94, 0.96, 0.98, 1)   # 页面背景
+C_CARD     = (1, 1, 1, 1)            # 卡片背景
+C_BORDER   = (0.86, 0.89, 0.93, 1)   # 卡片描边
+C_ACCENT   = (0.13, 0.35, 0.62, 1)   # 主题蓝
+C_TITLE    = (0.12, 0.35, 0.62, 1)   # 分区标题
+C_TEXT     = (0.16, 0.20, 0.26, 1)   # 正文深灰(关键: 中文必须深色才看得见)
+C_SUBTEXT  = (0.42, 0.47, 0.53, 1)   # 次要文字
+C_VALUE    = (0.05, 0.45, 0.40, 1)   # 结果数字
+C_WHITE    = (1, 1, 1, 1)
+C_INPUT_BG = (0.98, 0.99, 1, 1)
+C_BTN_CALC = (0.13, 0.42, 0.70, 1)   # 计算按钮
+C_BTN_PDF  = (0.85, 0.36, 0.28, 1)   # 导出按钮
+C_OK       = (0.16, 0.62, 0.36, 1)
+C_CANCEL   = (0.52, 0.56, 0.61, 1)
+C_RESET    = (0.85, 0.62, 0.16, 1)
+
+
+# ========== 统一控件(保证中文字体 + 正确颜色) ==========
+class CLabel(Label):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("font_name", CHINESE_FONT)
+        kwargs.setdefault("color", C_TEXT)
+        super().__init__(**kwargs)
+
+
+class CButton(Button):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("font_name", CHINESE_FONT)
+        kwargs.setdefault("background_normal", "")
+        kwargs.setdefault("background_color", C_ACCENT)
+        kwargs.setdefault("color", C_WHITE)
+        super().__init__(**kwargs)
+
+
+class CSpinner(Spinner):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("font_name", CHINESE_FONT)
+        kwargs.setdefault("color", C_TEXT)
+        super().__init__(**kwargs)
+
+
+class CTextInput(TextInput):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("font_name", CHINESE_FONT)
+        kwargs.setdefault("foreground_color", C_TEXT)
+        kwargs.setdefault("background_color", C_INPUT_BG)
+        kwargs.setdefault("font_size", "15sp")
+        kwargs.setdefault("padding", dp(8))
+        super().__init__(**kwargs)
+
+
+class Card(BoxLayout):
+    """带描边的白色卡片容器。"""
+    def __init__(self, **kwargs):
+        kwargs.setdefault("orientation", "vertical")
+        kwargs.setdefault("padding", dp(10))
+        kwargs.setdefault("spacing", dp(8))
+        kwargs.setdefault("size_hint_y", None)
+        super().__init__(**kwargs)
+        with self.canvas.before:
+            Color(*C_BORDER)
+            self._border = Rectangle(pos=self.pos, size=self.size)
+            Color(*C_CARD)
+            self._fill = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._update_rect, size=self._update_rect)
+
+    def _update_rect(self, *args):
+        self._border.pos = self.pos
+        self._border.size = self.size
+        self._fill.pos = (self.x + 1, self.y + 1)
+        self._fill.size = (self.width - 2, self.height - 2)
+
+
+class SectionTitle(CLabel):
+    def __init__(self, text="", **kwargs):
+        kwargs.setdefault("color", C_TITLE)
+        kwargs.setdefault("size_hint_y", None)
+        kwargs.setdefault("height", dp(24))
+        kwargs.setdefault("font_size", "16sp")
+        kwargs.setdefault("bold", True)
+        super().__init__(text=text, **kwargs)
+
+
+class FormLabel(CLabel):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("size_hint_x", None)
+        kwargs.setdefault("width", dp(86))
+        kwargs.setdefault("font_size", "14sp")
+        kwargs.setdefault("color", C_TEXT)
+        super().__init__(**kwargs)
+
+
+# ========== 主界面 ==========
+class MainScreen(BoxLayout):
+    def __init__(self, app, **kwargs):
+        super().__init__(orientation="vertical", padding=dp(10), spacing=dp(8), **kwargs)
+        self.app = app
+        self.cfg = load_config()
+        self.calculator = self._make_calc()
+        self.current_params = None
+        self.current_result = None
+        self.current_pdf = None
+        self._focus_widgets = []       # 主界面输入框焦点链
+        self._extra_focus = []         # 弹窗输入框(打开设置时临时加入)
+        self._built = False
+
+        with self.canvas.before:
+            Color(*C_BG)
+            self._bg = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._update_rect, size=self._update_rect)
+
+        # 全局 Tab 键 -> 焦点切换
+        Window.bind(on_key_down=self._on_key_down)
+        # 布局完成后构建一次界面(只构建一次, 避免重复堆叠)
+        Clock.schedule_once(lambda dt: self._build_ui(), 0)
+
+    def _update_rect(self, *args):
+        self._bg.pos = self.pos
+        self._bg.size = self.size
+
+    def _build_ui(self):
+        if self._built:
+            return
+        self._built = True
+
+        # 1. 顶部标题栏
+        header = BoxLayout(orientation="horizontal", size_hint_y=None,
+                           height=dp(54), padding=dp(6), spacing=dp(8))
+        with header.canvas.before:
+            Color(*C_ACCENT)
+            self._hdr_rect = Rectangle(pos=header.pos, size=header.size)
+        header.bind(pos=lambda o, v: setattr(self._hdr_rect, "pos", v),
+                    size=lambda o, v: setattr(self._hdr_rect, "size", v))
+        header.add_widget(CLabel(text="枕包尺寸计算", font_size="20sp", bold=True,
+                                 color=C_WHITE, size_hint_x=1))
+        btn_settings = CButton(text="设置", size_hint_x=None, width=dp(76),
+                               font_size="15sp", background_color=(1, 1, 1, 0.18))
+        btn_settings.bind(on_release=self._open_settings)
+        header.add_widget(btn_settings)
+        self.add_widget(header)
+
+        # 2. 中部滚动区
+        scroll = ScrollView(do_scroll_x=False, do_scroll_y=True, bar_width=dp(4))
+        scroll_box = BoxLayout(orientation="vertical", spacing=dp(10), size_hint_y=None)
+        scroll_box.padding = dp(2)
+        scroll_box.bind(minimum_height=scroll_box.setter("height"))
+        scroll_box.add_widget(self._build_info_section())
+        scroll_box.add_widget(self._build_board_section())
+        scroll_box.add_widget(self._build_option_section())
+        scroll_box.add_widget(self._build_seal_section())
+        scroll_box.add_widget(self._build_remark_section())
+        scroll_box.add_widget(self._build_result_section())
+        # 底部留白, 方便滚动到底
+        scroll_box.add_widget(Widget(size_hint_y=None, height=dp(8)))
+        scroll.add_widget(scroll_box)
+        self.add_widget(scroll)
+
+        # 3. 底部按钮栏
+        btn_bar = BoxLayout(orientation="horizontal", size_hint_y=None,
+                            height=dp(58), spacing=dp(10))
+        btn_calc = CButton(text="计算", font_size="17sp", bold=True,
+                           background_color=C_BTN_CALC)
+        btn_calc.bind(on_release=self._calculate)
+        btn_pdf = CButton(text="导出PDF", font_size="16sp",
+                          background_color=C_BTN_PDF, disabled=True)
+        btn_pdf.bind(on_release=self._export_pdf)
+        self.btn_pdf = btn_pdf
+        btn_bar.add_widget(btn_calc)
+        btn_bar.add_widget(btn_pdf)
+        self.add_widget(btn_bar)
+
+        # 4. 状态栏
+        self.status = CLabel(text="请填写药板参数后点击「计算」。",
+                             size_hint_y=None, height=dp(28),
+                             font_size="13sp", color=C_SUBTEXT)
+        self.add_widget(self.status)
+
+    # ===== 焦点 / 键盘 =====
+    def _make_input(self, **kwargs):
+        """创建输入框并登记到焦点链, 回车跳下一格。"""
+        inp = CTextInput(**kwargs)
+        self._focus_widgets.append(inp)
+        inp.bind(on_text_validate=lambda w: self._focus_next(w))
+        return inp
+
+    def _focus_next(self, current, backward=False):
+        chain = self._focus_widgets + self._extra_focus
+        if not chain:
+            return
+        if current in chain:
+            i = chain.index(current)
+            i = (i - 1) if backward else (i + 1)
+            i %= len(chain)
+        else:
+            i = 0
+        target = chain[i]
+        target.focus = True
+        try:
+            target.select_all()
+        except Exception:
+            pass
+
+    def _on_key_down(self, window, key, scancode, codepoint, modifier):
+        """Tab / Shift+Tab 在输入框之间切换焦点。"""
+        if key == 9:  # Tab
+            chain = self._focus_widgets + self._extra_focus
+            if not chain:
+                return True
+            focused = next((w for w in chain if w.focus), None)
+            self._focus_next(focused or chain[0], backward="shift" in modifier)
+            return True
+        return False
+
+    # ===== 分区构建 =====
+    def _build_info_section(self):
+        card = Card(height=dp(212))
+        card.add_widget(SectionTitle("客户信息"))
+        grid = GridLayout(cols=2, size_hint_y=None, height=dp(176), spacing=dp(6))
+        self.info_inputs = {}
+        for label_text, key in [
+            ("客户名称：", "customer"), ("项目名称：", "project"),
+            ("设备台号：", "machine_no"), ("业务员：", "salesman"),
+        ]:
+            grid.add_widget(FormLabel(text=label_text))
+            inp = self._make_input(multiline=False)
+            grid.add_widget(inp)
+            self.info_inputs[key] = inp
+        card.add_widget(grid)
+        return card
+
+    def _build_board_section(self):
+        card = Card(height=dp(230))
+        card.add_widget(SectionTitle("药板参数 (mm)"))
+        row_name = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        row_name.add_widget(FormLabel(text="药板名称："))
+        self.cb_board = self._make_input(multiline=False)
+        row_name.add_widget(self.cb_board)
+        card.add_widget(row_name)
+
+        grid = GridLayout(cols=2, size_hint_y=None, height=dp(160), spacing=dp(6))
+        self.board_inputs = {}
+        for label_text, key, default in [
+            ("长度 cd：", "cd", "98"), ("宽度 kd：", "kd", "70"),
+            ("高度 hd：", "hd", "11.9"), ("数量 sl：", "sl", "1"),
+        ]:
+            grid.add_widget(FormLabel(text=label_text))
+            inp = self._make_input(multiline=False, text=default, input_filter="float")
+            inp._field_key = key
+            grid.add_widget(inp)
+            self.board_inputs[key] = inp
+        card.add_widget(grid)
+        return card
+
+    def _build_option_section(self):
+        card = Card(height=dp(150))
+        card.add_widget(SectionTitle("选项"))
+
+        dryer_row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                              height=dp(44), spacing=dp(8))
+        self.chk_dryer = CheckBox(size_hint_x=None, width=dp(40))
+        self.chk_dryer.bind(active=self._toggle_dryer)
+        dryer_row.add_widget(self.chk_dryer)
+        dryer_row.add_widget(CLabel(text="有干燥剂", font_size="15sp",
+                                    size_hint_x=None, width=dp(92)))
+        dryer_row.add_widget(CLabel(text="厚度:", font_size="13sp",
+                                    size_hint_x=None, width=dp(40), color=C_SUBTEXT))
+        self.spin_hd1 = CTextInput(text="5", input_filter="float",
+                                   size_hint_x=None, width=dp(64),
+                                   multiline=False, disabled=True)
+        self._focus_widgets.append(self.spin_hd1)
+        dryer_row.add_widget(self.spin_hd1)
+        dryer_row.add_widget(Widget())
+        card.add_widget(dryer_row)
+
+        corner_row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                               height=dp(44), spacing=dp(8))
+        self.chk_corner = CheckBox(size_hint_x=None, width=dp(40))
+        corner_row.add_widget(self.chk_corner)
+        corner_row.add_widget(CLabel(text="有插角", font_size="15sp",
+                                     size_hint_x=None, width=dp(92)))
+        corner_row.add_widget(Widget())
+        card.add_widget(corner_row)
+        return card
+
+    def _toggle_dryer(self, checkbox, active):
+        self.spin_hd1.disabled = not active
+
+    def _build_seal_section(self):
+        card = Card(height=dp(168))
+        card.add_widget(SectionTitle("封合样式"))
+        grid = GridLayout(cols=2, size_hint_y=None, height=dp(128), spacing=dp(8))
+        self.seal_spinners = {}
+        for label_text, key in [
+            ("横封样式", "horizontal"), ("切刀样式", "cutter"), ("纵封(中封)", "vertical"),
+        ]:
+            grid.add_widget(FormLabel(text=label_text + "："))
+            sp = CSpinner(text="—", values=["—"], font_size="14sp",
+                          size_hint=(1, None), height=dp(40))
+            self.seal_spinners[key] = sp
+            grid.add_widget(sp)
+        card.add_widget(grid)
+        self._refresh_style_spinners(first_run=True)
+        return card
+
+    def _refresh_style_spinners(self, first_run=False):
+        preferred = {"horizontal": "网纹", "cutter": "锯齿", "vertical": "网纹"}
+        for key in ("horizontal", "cutter", "vertical"):
+            vals = self.cfg["styles"].get(key, [])
+            if key in self.seal_spinners:
+                self.seal_spinners[key].values = vals
+                target = preferred.get(key, "") if first_run else self.seal_spinners[key].text
+                if target in vals:
+                    self.seal_spinners[key].text = target
+                elif vals:
+                    self.seal_spinners[key].text = vals[0]
+
+    def _build_remark_section(self):
+        card = Card(height=dp(140))
+        card.add_widget(SectionTitle("注意事项"))
+        default_remark = self.cfg.get("remark") or "请确认药板规格无误后再生产"
+        self.edit_remark = CTextInput(
+            multiline=True, font_size="13sp", text=default_remark,
+            size_hint_y=None, height=dp(96))
+        card.add_widget(self.edit_remark)
+        return card
+
+    def _build_result_section(self):
+        card = Card(height=dp(258))
+        card.add_widget(SectionTitle("计算结果"))
+        self.result_labels = {}
+        grid = GridLayout(cols=2, size_hint_y=None, height=dp(216), spacing=dp(4))
+        for key, label_text in [
+            ("L", "L 色标间距"), ("W", "W 膜宽"),
+            ("L1", "L1 袋长"), ("W1", "W1 袋宽"),
+            ("H1", "H1 袋厚"), ("W2", "W2 插角袋宽"),
+        ]:
+            grid.add_widget(CLabel(text=label_text, font_size="14sp",
+                                   color=C_SUBTEXT, size_hint_x=None, width=dp(120)))
+            lbl = CLabel(text="—", font_size="17sp", bold=True,
+                         color=C_VALUE, halign="left")
+            grid.add_widget(lbl)
+            self.result_labels[key] = lbl
+        card.add_widget(grid)
+        return card
+
+    # ===== 收集参数 & 计算 =====
+    def _make_calc(self):
+        return Calculator(
+            formulas=self.cfg.get("formulas"),
+            tolerance=self.cfg.get("tolerance"),
+            rounding=self.cfg.get("rounding", "round"),
+        )
+
+    def _collect_params(self):
+        def val(name):
+            try:
+                return float(self.board_inputs[name].text)
+            except ValueError:
+                return 0.0
+
+        return InputParams(
+            customer=self.info_inputs["customer"].text.strip(),
+            project=self.info_inputs["project"].text.strip(),
+            machine_no=self.info_inputs["machine_no"].text.strip(),
+            salesman=self.info_inputs["salesman"].text.strip(),
+            board_name=self.cb_board.text.strip(),
+            cd=val("cd"), kd=val("kd"), hd=val("hd"),
+            sl=int(float(self.board_inputs["sl"].text or 1)),
+            has_dryer=self.chk_dryer.active,
+            hd1=float(self.spin_hd1.text or 5),
+            has_corner=self.chk_corner.active,
+            horizontal_seal_style=self.seal_spinners["horizontal"].text,
+            cutter_style=self.seal_spinners["cutter"].text,
+            vertical_seal_style=self.seal_spinners["vertical"].text,
+            remark=self.edit_remark.text.strip(),
+        )
+
+    def _calculate(self, btn):
+        p = self._collect_params()
+        if p.cd <= 0 or p.kd <= 0 or p.hd <= 0:
+            self._toast("药板的长度、宽度、高度必须大于 0")
+            return
+        try:
+            r = self.calculator.compute(p)
+            self.current_params = p
+            self.current_result = r
+            for key, lbl in self.result_labels.items():
+                lbl.text = r.display(key)
+            self.btn_pdf.disabled = False
+            self.status.text = "计算完成，可导出 PDF"
+        except Exception as e:
+            traceback.print_exc()
+            self._toast("计算错误: " + str(e))
+
+    def _export_pdf(self, btn):
+        if not self.current_result:
+            return
+        try:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_customer = "".join(c for c in self.current_params.customer
+                                    if c.isalnum() or c in "_-") or "output"
+            safe_board = "".join(c for c in self.current_params.board_name
+                                 if c.isalnum() or c in "_-×X") or "board"
+            name = f"{safe_customer}_{safe_board}_{ts}.pdf"
+            path = os.path.join(OUTPUT_DIR, name)
+            draw_drawing(path, self.current_params, self.current_result, self.cfg)
+            self.current_pdf = path
+            self._toast("PDF 已生成:\n" + path)
+        except Exception as e:
+            traceback.print_exc()
+            self._toast("导出失败: " + str(e))
+
+    # ===== 设置对话框 =====
+    def _open_settings(self, btn):
+        cfg = self.cfg.copy()
+        # 用普通 BoxLayout(size_hint 默认 1,1), 不能用 Card(它强制 size_hint_y=None,
+        # 会导致弹窗内容不撑满、ScrollView 分配不到高度)。背景自行绘制。
+        content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+        with content.canvas.before:
+            Color(*C_BG)
+            self._set_bg = Rectangle(pos=content.pos, size=content.size)
+        content.bind(pos=lambda o, v: setattr(self._set_bg, "pos", v),
+                     size=lambda o, v: setattr(self._set_bg, "size", v))
+        content.add_widget(CLabel(text="系统设置", font_size="20sp", bold=True,
+                                  color=C_ACCENT, size_hint_y=None, height=dp(34)))
+        content.add_widget(CLabel(
+            text="计算顺序: L → W → zjs → L1 → W1 → H1 → W2\n"
+                 "变量: cd(长) kd(宽) hd(高) sl(数量) hd1(干燥剂) h=hd*sl+hd1",
+            font_size="12sp", color=C_SUBTEXT, size_hint_y=None, height=dp(58)))
+
+        self.formula_edits = {}
+        self.tol_edits = {}
+        scroll_inner = BoxLayout(orientation="vertical", spacing=dp(6), size_hint_y=None)
+        scroll_inner.bind(minimum_height=scroll_inner.setter("height"))
+
+        for key in FORMULA_ORDER:
+            info = cfg["formulas"][key]
+            fe = CTextInput(text=info["formula"], multiline=False, font_size="12sp",
+                            size_hint=(1, None), height=dp(40))
+            grid = GridLayout(cols=3, size_hint_y=None, height=dp(46), spacing=dp(4))
+            grid.add_widget(CLabel(text=info["name"], font_size="12sp",
+                                   size_hint_x=None, width=dp(128)))
+            grid.add_widget(fe)
+            tol_box = BoxLayout(orientation="horizontal", spacing=dp(2))
+            tol_box.add_widget(CLabel(text="公差", font_size="11sp",
+                                      size_hint_x=None, width=dp(32)))
+            te = CTextInput(text=str(cfg["tolerance"].get(key, 0)), multiline=False,
+                            font_size="12sp", input_filter="int",
+                            size_hint_x=None, width=dp(48))
+            tol_box.add_widget(te)
+            grid.add_widget(tol_box)
+            scroll_inner.add_widget(grid)
+            self.formula_edits[key] = fe
+            self.tol_edits[key] = te
+
+        scroll = ScrollView(do_scroll_y=True, do_scroll_x=False, size_hint=(1, 1))
+        scroll.add_widget(scroll_inner)
+        content.add_widget(scroll)
+
+        round_box = BoxLayout(orientation="horizontal", size_hint_y=None,
+                              height=dp(44), spacing=dp(8))
+        round_box.add_widget(CLabel(text="取整方式:", font_size="13sp",
+                                    size_hint_x=None, width=dp(80)))
+        self.round_spinner = CSpinner(
+            text=cfg.get("rounding", "round"), values=["round", "ceil", "floor"],
+            size_hint=(None, None), size=(dp(120), dp(40)))
+        round_box.add_widget(self.round_spinner)
+        round_box.add_widget(Widget())
+        content.add_widget(round_box)
+        content.add_widget(CLabel(text="round=四舍五入  ceil=向上取整  floor=向下取整",
+                                  font_size="10sp", color=C_SUBTEXT,
+                                  size_hint_y=None, height=dp(18)))
+
+        btn_row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                            height=dp(48), spacing=dp(8))
+        btn_reset = CButton(text="恢复默认", font_size="14sp", background_color=C_RESET)
+        btn_cancel = CButton(text="取消", font_size="14sp", background_color=C_CANCEL)
+        btn_ok = CButton(text="保存", font_size="14sp", background_color=C_OK)
+        for b in (btn_reset, btn_cancel, btn_ok):
+            btn_row.add_widget(b)
+        content.add_widget(btn_row)
+
+        popup = Popup(title="", content=content, size_hint=(0.95, 0.95),
+                      auto_dismiss=False, separator_height=0)
+
+        def on_ok(*a):
+            for key in FORMULA_ORDER:
+                cfg["formulas"][key]["formula"] = self.formula_edits[key].text.strip()
+                try:
+                    cfg["tolerance"][key] = int(self.tol_edits[key].text)
+                except ValueError:
+                    cfg["tolerance"][key] = 0
+            cfg["rounding"] = self.round_spinner.text
+            save_config(cfg)
+            self.cfg = cfg
+            self.calculator = self._make_calc()
+            self._refresh_style_spinners()
+            popup.dismiss()
+            self.status.text = "设置已保存"
+
+        def on_reset(*a):
+            d = default_config()
+            for key in FORMULA_ORDER:
+                self.formula_edits[key].text = d["formulas"][key]["formula"]
+                self.tol_edits[key].text = str(d["tolerance"][key])
+            self.round_spinner.text = d["rounding"]
+
+        def on_dismiss(*a):
+            self._extra_focus = []
+
+        btn_ok.bind(on_release=on_ok)
+        btn_cancel.bind(on_release=popup.dismiss)
+        btn_reset.bind(on_release=on_reset)
+        popup.bind(on_dismiss=on_dismiss)
+        # 弹窗内输入框也加入焦点链
+        self._extra_focus = list(self.formula_edits.values()) + list(self.tol_edits.values())
+        popup.open()
+
+    def _toast(self, msg):
+        lbl = CLabel(text=msg, font_size="14sp", halign="center", valign="middle")
+        p = Popup(title="", content=lbl, size_hint=(None, None),
+                  size=(dp(360), dp(150)), auto_dismiss=True, separator_height=0)
+        p.open()
+        Clock.schedule_once(lambda *a: p.dismiss(), 2.5)
+
+
+# ========== App 入口 ==========
+class PillowPackApp(App):
+    title = "枕包尺寸计算"
+
+    def build(self):
+        return MainScreen(self)
+
+    def on_start(self):
+        print("=" * 50)
+        print("枕包尺寸计算 - 安卓版")
+        print(f"字体: {CHINESE_FONT}")
+        print(f"配置: {CONFIG_PATH}")
+        print(f"输出: {OUTPUT_DIR}")
+        print("=" * 50)
+
+
+if __name__ == "__main__":
+    PillowPackApp().run()
