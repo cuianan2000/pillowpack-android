@@ -27,9 +27,30 @@ jobs:
             cmake libffi-dev libssl-dev build-essential ccache \
             mercurial python3-dev patchelf
 
-      - name: 检查打包配置
+      - name: 准备自带 reportlab 并检查配置
         run: |
-          test -d reportlab || { echo "缺少 reportlab/ 目录，PDF 导出会失败" >&2; exit 1; }
+          # p4a 自带 recipe 的 reportlab 下载地址已 403；这里直接拉 PyPI 源码放进项目，
+          # 这样即使上传仓库时漏掉 reportlab/ 文件夹，也能自动补齐。
+          if [ ! -d reportlab ]; then
+            python - <<'PYEOF'
+          import urllib.request, tarfile, io, os, shutil
+          url = 'https://files.pythonhosted.org/packages/source/r/reportlab/reportlab-4.2.5.tar.gz'
+          print('downloading reportlab 4.2.5 sdist ...')
+          data = urllib.request.urlopen(url, timeout=180).read()
+          tf = tarfile.open(fileobj=io.BytesIO(data))
+          prefix = 'reportlab-4.2.5/src/reportlab/'
+          members = [m for m in tf.getmembers() if m.name.startswith(prefix)]
+          assert members, 'reportlab source not found in sdist'
+          tf.extractall('.', members=members)
+          src = os.path.join('reportlab-4.2.5', 'src', 'reportlab')
+          if os.path.exists('reportlab'):
+              shutil.rmtree('reportlab')
+          shutil.move(src, 'reportlab')
+          shutil.rmtree('reportlab-4.2.5', ignore_errors=True)
+          print('reportlab/ ready:', len(os.listdir('reportlab')), 'entries')
+          PYEOF
+          fi
+          test -d reportlab || { echo "reportlab/ 准备失败，PDF 导出会失败" >&2; exit 1; }
           if grep -qE '^requirements[[:space:]]*=.*reportlab' buildozer.spec; then
             echo "reportlab 必须由项目自带，不能写进 requirements（p4a recipe 下载地址已 403）" >&2
             exit 1
