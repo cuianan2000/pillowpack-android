@@ -159,7 +159,16 @@ jobs:
                   ).replace(
                       'host_python = sh.Command(ctx.hostpython)',
                       'host_python = sh.Command(sys.executable)  # patched: build venv with working system Python',
+                  ).replace(
+                      'venv/bin/pip', 'pip'
                   )
+                  # 再按行兜底：有些版本该行带额外空格/注释，整串替换会漏掉
+                  lines = new.splitlines()
+                  for i, line in enumerate(lines):
+                      if 'host_python = sh.Command(ctx.hostpython)' in line:
+                          indent = line[:len(line) - len(line.lstrip())]
+                          lines[i] = indent + 'host_python = sh.Command(sys.executable)  # patched'
+                  new = "\n".join(lines) + "\n"
                   if new != src:
                       with open(path, 'w', encoding='utf-8') as f:
                           f.write(new)
