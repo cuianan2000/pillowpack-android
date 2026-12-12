@@ -1,0 +1,74 @@
+name: 回传 APK 到仓库
+
+# GitHub Actions 的 artifact 存在 Azure Blob (productionresultssa*.blob.core.windows.net)，
+# 该域名在国内网络被阻断，仓库页面点「下载」会失败。
+# 本工作流在 GitHub 侧的 runner 上把已构建好的 artifact 取下来，
+# 转存为仓库普通文件 dist/*.apk，之后可从 raw.githubusercontent.com 正常下载。
+# 不会重新执行 Buildozer 构建，通常 1~2 分钟完成。
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '源构建 run id（留空则自动取最近一次成功的构建）'
+        required: false
+        default: ''
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  retrieve:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 确定源构建 run id
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RID="${{ inputs.run_id }}"
+          if [ -z "$RID" ]; then
+            RID=$(gh api "repos/${{ github.repository }}/actions/workflows/build-apk.yml/runs?per_page=20&status=success" \
+              --jq '.workflow_runs[0].id')
+          fi
+          test -n "$RID" || { echo "找不到成功的构建 run"; exit 1; }
+          echo "run_id=$RID" >> "$GITHUB_OUTPUT"
+          echo "源构建 run id: $RID"
+
+      - name: 下载已构建的 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: 枕包尺寸计算-APK
+          run-id: ${{ steps.pick.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: _artifact
+
+      - name: 整理 APK 到 dist/
+        run: |
+          mkdir -p dist
+          echo "artifact 内容："
+          find _artifact -maxdepth 3 -type f -printf '%p %s bytes\n'
+          APK=$(find _artifact -name '*.apk' -type f | head -1)
+          if [ -z "$APK" ]; then echo "artifact 中没有 APK" >&2; exit 1; fi
+          cp "$APK" "dist/枕包尺寸计算_正式版.apk"
+          sha256sum "dist/枕包尺寸计算_正式版.apk"
+          ls -lh dist/
+
+      - name: 推送 APK 到仓库
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/枕包尺寸计算_正式版.apk
+          if git diff --cached --quiet; then
+            echo "APK 与仓库中现有版本一致，无需提交"
+          else
+            git commit -m "回传正式版 APK (源构建 run ${{ steps.pick.outputs.run_id }})"
+            git push
+          fi
+          echo "RAW_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/dist/%E6%9E%95%E5%8C%85%E5%B0%BA%E5%AF%B8%E8%AE%A1%E7%AE%97_%E6%AD%A3%E5%BC%8F%E7%89%88.apk"
