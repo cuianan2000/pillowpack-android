@@ -176,29 +176,35 @@ jobs:
           print('patched p4a pip upgrade in:', changed)
           PYEOF
 
-      - name: 修复实际运行的 p4a 与缓存 venv
+      - name: 准备打过补丁的 p4a 源码
         run: |
+          # buildozer 默认在构建时才把 p4a clone 到全局缓存，无法提前补丁；
+          # 这里自己 clone 一份并通过 p4a.source_dir 直接指过去。
+          if [ ! -d p4a_src/pythonforandroid ]; then
+            git clone -q --depth 1 -b master https://github.com/kivy/python-for-android.git p4a_src
+          fi
           python - <<'PYEOF'
-          import os, glob, shutil
-          # buildozer 用 PYTHONPATH 指向全局缓存里的 p4a 源码（~/.buildozer/android/platform）
-          real = os.path.expanduser('~/.buildozer/android/platform/python-for-android')
-          print('real p4a package:', real, 'exists:', os.path.isdir(real))
-          assert os.path.isdir(real), 'p4a source dir not found in global cache'
+          import os, glob
+          root = 'p4a_src/pythonforandroid'
           patched = []
-          for path in glob.glob(os.path.join(real, '**', '*.py'), recursive=True):
+          for path in glob.glob(os.path.join(root, '**', '*.py'), recursive=True):
               with open(path, encoding='utf-8') as f:
                   src = f.read()
               new = src.replace('pip install -U pip', 'pip install pip==25.2')
+              new = new.replace('"-U", "pip", "wheel",', '"pip==25.2", "wheel",')
               if new != src:
                   with open(path, 'w', encoding='utf-8') as f:
                       f.write(new)
                   patched.append(path)
-          print('patched real p4a files:', patched)
-          # 缓存里由 Python 3.14 生成的 venv 中 pip 已损坏，删掉让 p4a 重建
-          for venv in glob.glob('.buildozer/android/platform/build-*/build/venv'):
-              shutil.rmtree(venv, ignore_errors=True)
-              print('removed broken cached venv:', venv)
+          print('patched p4a files:', patched)
+          assert patched, 'no pip upgrade command found in p4a source'
           PYEOF
+          # 必须插在 [app] 段内（[buildozer] 段之前），追加到文件末尾会被解析到错误的段
+          sed -i "/^\[buildozer\]/i p4a.source_dir = $GITHUB_WORKSPACE/p4a_src" buildozer.spec
+          grep -n 'p4a.source_dir' buildozer.spec
+          # 缓存里由 Python 3.14 生成的 venv 中 pip 已半升级损坏，删掉让 p4a 重建
+          rm -rf .buildozer/android/platform/build-*/build/venv
+          echo 'purged broken cached venv'
 
       - name: 构建 APK（debug）
         run: buildozer -v android debug
