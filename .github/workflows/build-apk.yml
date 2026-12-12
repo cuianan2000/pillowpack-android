@@ -27,6 +27,14 @@ jobs:
             cmake libffi-dev libssl-dev build-essential ccache \
             mercurial python3-dev patchelf
 
+      - name: 检查打包配置
+        run: |
+          test -d reportlab || { echo "缺少 reportlab/ 目录，PDF 导出会失败" >&2; exit 1; }
+          if grep -qE '^requirements[[:space:]]*=.*reportlab' buildozer.spec; then
+            echo "reportlab 必须由项目自带，不能写进 requirements（p4a recipe 下载地址已 403）" >&2
+            exit 1
+          fi
+
       - name: 安装构建工具
         run: |
           python -m pip install --upgrade pip setuptools wheel
