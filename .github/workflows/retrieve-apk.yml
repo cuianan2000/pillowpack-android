@@ -57,8 +57,8 @@ jobs:
           APK=$(find _artifact -name '*.apk' -type f | head -1)
           if [ -z "$APK" ]; then echo "artifact 中没有 APK" >&2; exit 1; fi
           cp "$APK" "dist/枕包尺寸计算_正式版.apk"
-          # 再存一份带版本标识的名字：避免手机下载目录里与旧版同名，用户拿错文件
-          cp "$APK" "dist/枕包尺寸计算_v2修复版.apk"
+          # 带版本标识的唯一文件名，与 App 标题栏显示的 v2.0.0 对应，避免拿错旧文件
+          cp "$APK" "dist/枕包尺寸计算_v2.0.0.apk"
           sha256sum dist/*.apk
           ls -lh dist/
 
