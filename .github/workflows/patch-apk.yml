@@ -33,6 +33,10 @@ jobs:
 
           src = tarfile.open(fileobj=io.BytesIO(tar_data))
           src.extractall(tmp)
+          # tar 里有些文件带只读权限，打包前全部放开，避免 PermissionError
+          for dirpath, _, filenames in os.walk(tmp):
+              for fn in filenames:
+                  os.chmod(os.path.join(dirpath, fn), 0o644)
           old_pyc = os.path.join(tmp, 'main.pyc')
           if os.path.exists(old_pyc):
               os.remove(old_pyc)
