@@ -10,6 +10,7 @@
 """
 import os
 import sys
+import subprocess
 import traceback
 from datetime import datetime
 
@@ -22,6 +23,8 @@ else:
 # ========== Kivy 环境 (必须在 import kivy 之前) ==========
 os.environ["KIVY_HOME"] = os.path.join(BASE_DIR, ".kivy_home")
 os.makedirs(os.environ["KIVY_HOME"], exist_ok=True)
+# 允许自定义参数 (--selftest) 传给程序, 不被 Kivy 的参数解析器拦截
+os.environ.setdefault("KIVY_NO_ARGS", "1")
 
 from kivy.config import Config
 Config.set("kivy", "log_enable", "0")
@@ -73,12 +76,13 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
-from kivy.uix.spinner import Spinner
+from kivy.uix.spinner import Spinner  # 原生 Spinner 已弃用, 保留仅作兼容
 from kivy.uix.button import Button
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
 from kivy.uix.widget import Widget
+from kivy.properties import ListProperty
 from kivy.graphics import Color, Rectangle
 from kivy.metrics import dp
 from kivy.clock import Clock
@@ -136,22 +140,85 @@ class CSpinnerOption(Button):
     def __init__(self, **kwargs):
         kwargs.setdefault("font_name", CHINESE_FONT)
         kwargs.setdefault("background_normal", "")
+        kwargs.setdefault("background_down", "")
         kwargs.setdefault("background_color", C_SPIN_OPT)
         kwargs.setdefault("color", C_TEXT)
         kwargs.setdefault("font_size", "14sp")
         super().__init__(**kwargs)
 
 
-class CSpinner(Spinner):
+class CSpinner(Button):
+    """自定义下拉框：点击弹出浅色选项列表。
+
+    不再使用 Kivy 原生 Spinner —— 它的 DropDown 在自定义背景/字体补丁后,
+    部分安卓机上会出现点不开、或弹出后看不清的情况。
+    改用 Popup 实现: 颜色/字体/点击行为完全可控, 电脑与安卓表现一致。
+    对外仍保留 .values / .text 接口, 原有业务代码无需改动。
+    """
+    values = ListProperty([])
+
     def __init__(self, **kwargs):
         kwargs.setdefault("font_name", CHINESE_FONT)
         kwargs.setdefault("color", C_TEXT)
-        # Kivy 默认 Spinner 用深灰 atlas 图作背景，配深色文字会看不清
         kwargs.setdefault("background_normal", "")
         kwargs.setdefault("background_down", "")
         kwargs.setdefault("background_color", C_SPIN_BG)
-        kwargs.setdefault("option_cls", CSpinnerOption)
+        kwargs.setdefault("font_size", "14sp")
+        kwargs.setdefault("halign", "center")
+        kwargs.setdefault("valign", "middle")
         super().__init__(**kwargs)
+        self._options_popup = None
+        self.bind(on_release=self._show_options)
+
+    def _show_options(self, *args):
+        if not self.values:
+            return
+        if self._options_popup is not None:
+            self._options_popup.dismiss()
+            return
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+        with box.canvas.before:
+            Color(*C_TOAST_BG)
+            bg = Rectangle(pos=box.pos, size=box.size)
+        box.bind(pos=lambda o, v: setattr(bg, "pos", v),
+                 size=lambda o, v: setattr(bg, "size", v))
+        box.add_widget(CLabel(text="请选择", font_size="16sp", bold=True,
+                              color=C_ACCENT, size_hint_y=None, height=dp(32)))
+        inner = BoxLayout(orientation="vertical", spacing=dp(4), size_hint_y=None)
+        inner.bind(minimum_height=inner.setter("height"))
+        for value in self.values:
+            opt = CSpinnerOption(text=value, size_hint_y=None, height=dp(42))
+            opt.bind(on_release=lambda btn, v=value: self._select(v))
+            inner.add_widget(opt)
+        sv = ScrollView(do_scroll_x=False, do_scroll_y=True, size_hint=(1, 1))
+        sv.add_widget(inner)
+        box.add_widget(sv)
+        btn_close = CButton(text="关闭", font_size="14sp",
+                            background_color=C_CANCEL,
+                            size_hint_y=None, height=dp(40))
+        box.add_widget(btn_close)
+        h = min(dp(32 + 46 * len(self.values) + 66), dp(430))
+        popup = Popup(title="", content=box, size_hint=(0.86, None),
+                      height=h, auto_dismiss=True, separator_height=0)
+        try:
+            popup.background = ""
+            popup.background_color = C_TOAST_BG
+        except Exception:
+            pass
+        btn_close.bind(on_release=popup.dismiss)
+        popup.bind(on_dismiss=lambda *a: self._on_popup_closed())
+        self._options_popup = popup
+        popup.open()
+
+    def _on_popup_closed(self):
+        self._options_popup = None
+
+    def _select(self, value):
+        self.text = value
+        if self._options_popup is not None:
+            p = self._options_popup
+            self._options_popup = None
+            p.dismiss()
 
 
 class CTextInput(TextInput):
@@ -592,39 +659,65 @@ class MainScreen(BoxLayout):
             traceback.print_exc()
             self._toast("导出失败: " + str(e))
 
+    def _is_android(self):
+        """是否有 pyjnius / Android 运行时；电脑调试时为 False。"""
+        try:
+            import jnius  # noqa: F401
+            return True
+        except Exception:
+            return False
+
     def _open_pdf(self, mode):
-        """把 PDF 放进系统 Download 并用系统应用打开/分享，文件管理器也能直接看到。"""
+        """打开 / 分享 PDF。
+
+        安卓: 写入系统「下载」(MediaStore) 后用 Intent 打开或分享。
+        电脑: 用系统默认程序打开 / 定位到文件夹, 保证桌面也能完整验证流程。
+        """
         if not self.current_pdf or not os.path.isfile(self.current_pdf):
             self._toast("请先导出 PDF")
+            return
+        if not self._is_android():
+            self._desktop_open_pdf(mode)
             return
         try:
             from jnius import autoclass
 
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Intent = autoclass("android.content.Intent")
-            Uri = autoclass("android.net.Uri")
-            Build = autoclass("android.os.Build")
             context = PythonActivity.mActivity
 
-            if Build.VERSION.SDK_INT >= 29:
+            # VERSION 是 Build 里的静态嵌套类, pyjnius 必须用 $ 引用。
+            # 直接写 Build.VERSION 会报:
+            #   type object 'android.os.Build' has no attribute 'VERSION'
+            try:
+                sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
+            except Exception:
+                sdk = 29  # 取不到版本时按现代设备处理, 一律走 MediaStore
+
+            if sdk >= 29:
                 MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
                 ContentValues = autoclass("android.content.ContentValues")
                 values = ContentValues()
                 values.put("_display_name", os.path.basename(self.current_pdf))
                 values.put("_mime_type", "application/pdf")
                 values.put("relative_path", "Download/")
-                uri = context.getContentResolver().insert(
-                    MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
-                out = context.getContentResolver().openOutputStream(uri)
-                with open(self.current_pdf, "rb") as f:
-                    while True:
-                        chunk = f.read(64 * 1024)
-                        if not chunk:
-                            break
-                        out.write(bytearray(chunk))
-                out.close()
+                resolver = context.getContentResolver()
+                uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+                if uri is None:
+                    raise RuntimeError("系统「下载」目录写入失败")
+                out = resolver.openOutputStream(uri)
+                try:
+                    with open(self.current_pdf, "rb") as f:
+                        while True:
+                            chunk = f.read(64 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                finally:
+                    out.close()
             else:
                 File = autoclass("java.io.File")
+                Uri = autoclass("android.net.Uri")
                 uri = Uri.fromFile(File(self.current_pdf))
 
             if mode == "view":
@@ -634,15 +727,46 @@ class MainScreen(BoxLayout):
                 intent = Intent(Intent.ACTION_SEND)
                 intent.setType("application/pdf")
                 intent.putExtra(Intent.EXTRA_STREAM, uri)
-                intent = Intent.createChooser(intent, "分享 PDF")
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if mode == "share":
+                chooser = Intent.createChooser(intent, "分享 PDF")
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                intent = chooser
             context.startActivity(intent)
-            if Build.VERSION.SDK_INT >= 29:
-                self._toast("PDF 已同时保存到系统「下载」目录")
+            self._toast("已打开 PDF，文件同时保存在系统「下载」目录"
+                        if sdk >= 29 else "已打开 PDF")
         except Exception as e:
             traceback.print_exc()
             self._toast("打开/分享失败: " + str(e))
+
+    def _desktop_open_pdf(self, mode):
+        """电脑调试时的等效行为（无 jnius）。"""
+        path = os.path.abspath(self.current_pdf)
+        if os.environ.get("PILLOW_DESKTOP_DRY_RUN") == "1":
+            self._toast("桌面模拟：%s 正常 (%s)" %
+                        ("打开" if mode == "view" else "分享",
+                         os.path.basename(path)))
+            return
+        try:
+            if sys.platform.startswith("win"):
+                if mode == "view":
+                    os.startfile(path)
+                    self._toast("已用系统默认程序打开 PDF")
+                else:
+                    os.startfile(os.path.dirname(path))
+                    self._toast("已打开 PDF 所在文件夹，可复制/转发该文件")
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path if mode == "view"
+                                  else os.path.dirname(path)])
+                self._toast("已在访达中打开 PDF")
+            else:
+                subprocess.Popen(["xdg-open", path if mode == "view"
+                                  else os.path.dirname(path)])
+                self._toast("已打开 PDF / 所在文件夹")
+        except Exception as e:
+            self._toast("桌面打开失败: " + str(e))
 
     # ===== 设置对话框 =====
     def _open_settings(self, btn):
@@ -789,16 +913,239 @@ class MainScreen(BoxLayout):
 class PillowPackApp(App):
     title = "枕包尺寸计算"
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # 电脑模拟运行: python main.py --selftest  (或设环境变量 PILLOW_SELFTEST=1)
+        self.selftest = ("--selftest" in sys.argv or
+                         os.environ.get("PILLOW_SELFTEST") == "1")
+        # 真实界面截图: python main.py --shot
+        self.shot_mode = "--shot" in sys.argv
+
     def build(self):
         return MainScreen(self)
 
     def on_start(self):
         print("=" * 50)
-        print("枕包尺寸计算 - 安卓版")
+        print("枕包尺寸计算 - 安卓版 (电脑模拟)" if self.selftest
+              else "枕包尺寸计算 - 安卓版")
         print(f"字体: {CHINESE_FONT}")
         print(f"配置: {CONFIG_PATH}")
         print(f"输出: {OUTPUT_DIR}")
-        print("=" * 50)
+        print("=" * 50, flush=True)
+        if self.selftest:
+            Clock.schedule_once(self._run_selftest, 0.8)
+        elif self.shot_mode:
+            Clock.schedule_once(self._run_shots, 1.2)
+
+    def _save_shot(self, tag):
+        """截取真实窗口画面（含弹窗），保存到 output。"""
+        path = Window.screenshot(name="桌面模拟_%s.png" % tag)
+        dst = os.path.join(OUTPUT_DIR, "桌面模拟_%s.png" % tag)
+        try:
+            if os.path.exists(dst):
+                os.remove(dst)
+            os.replace(path, dst)
+        except Exception:
+            dst = path
+        print("[SHOT] %s -> %s" % (tag, dst), flush=True)
+        return dst
+
+    def _run_shots(self, dt):
+        """生成「下拉展开」真实窗口截图（颜色/文字/可点开的最直观证据）。"""
+        root = self.root
+        sp = root.seal_spinners["cutter"]
+        sp.dispatch("on_release")
+
+        def finish(*a):
+            self._save_shot("下拉打开")
+            if sp._options_popup is not None:
+                sp._options_popup.dismiss()
+            Clock.schedule_once(lambda *a: self.stop(), 0.3)
+
+        Clock.schedule_once(finish, 0.6)
+
+    def _run_selftest(self, dt):
+        """在真实 Kivy 窗口里跑一遍完整操作流程, 结果写入 output/桌面模拟结果.txt。"""
+        root = self.root
+        rows = []
+
+        def check(name, cond, extra=""):
+            ok = bool(cond)
+            rows.append((name, ok, str(extra)))
+            print(("[PASS] " if ok else "[FAIL] ") + name +
+                  (" | " + str(extra) if extra else ""), flush=True)
+
+        orig_toast = root._toast
+        toasts = []
+        root._toast = lambda msg: toasts.append(str(msg))
+        os.environ["PILLOW_DESKTOP_DRY_RUN"] = "1"
+        try:
+            # 1. 界面 / 字体
+            check("界面已构建", root._built and len(root.children) >= 3,
+                  "根控件子级=%d" % len(root.children))
+            check("中文字体已注册", CHINESE_FONT == "ChineseFont", CHINESE_FONT)
+
+            # 2. 封合样式下拉: 能点开、选项可见、能选中
+            sp = root.seal_spinners["horizontal"]
+            check("封合样式选项已加载", len(sp.values) >= 5,
+                  "横封选项数=%d" % len(sp.values))
+            sp.dispatch("on_release")
+            p = sp._options_popup
+            check("点击后下拉弹出", p is not None and p.parent is not None)
+            if p is not None:
+                opts = []
+
+                def walk(w):
+                    if isinstance(w, CSpinnerOption):
+                        opts.append(w)
+                    for c in w.children:
+                        walk(c)
+
+                walk(p.content)
+                check("下拉选项全部可见", len(opts) == len(sp.values),
+                      "选项按钮数=%d" % len(opts))
+                if opts:
+                    want = opts[-1].text
+                    opts[-1].dispatch("on_release")
+                    check("选中后文字更新", sp.text == want,
+                          "选=%s 现=%s" % (want, sp.text))
+                if sp._options_popup is not None:
+                    sp._options_popup.dismiss()
+            root._refresh_style_spinners(first_run=True)
+
+            # 3. 设置页: 长公式完整显示 + 取整方式下拉
+            root._open_settings(None)
+            fe = root.formula_edits.get("L1")
+            check("设置页公式完整显示", fe is not None and fe.multiline and
+                  "cd + 21" in fe.text,
+                  "L1=%s" % (fe.text.replace("\n", " ") if fe else ""))
+            rp = root.round_spinner
+            rp.dispatch("on_release")
+            check("取整方式下拉可打开", rp._options_popup is not None)
+            if rp._options_popup is not None:
+                rp._options_popup.dismiss()
+            for w in list(Window.children):
+                if isinstance(w, Popup):
+                    w.dismiss()
+
+            # 4. 计算
+            root.board_inputs["cd"].text = "100"
+            root.board_inputs["kd"].text = "60"
+            root.board_inputs["hd"].text = "5"
+            root.board_inputs["sl"].text = "2"
+            toasts.clear()
+            root._calculate(None)
+            check("计算成功", root.current_result is not None,
+                  "L=%s W=%s L1=%s" % (root.result_labels["L"].text,
+                                       root.result_labels["W"].text,
+                                       root.result_labels["L1"].text))
+            check("计算无报错", not any("错误" in t or "失败" in t for t in toasts),
+                  str(toasts))
+
+            # 5. 导出 PDF
+            root._export_pdf(None)
+            pdf = root.current_pdf
+            ok_pdf = bool(pdf) and os.path.isfile(pdf) and os.path.getsize(pdf) > 1000
+            check("PDF 导出成功", ok_pdf,
+                  "%s (%s bytes)" % (os.path.basename(pdf or ""),
+                                     os.path.getsize(pdf) if ok_pdf else 0))
+            check("打开/分享按钮已启用",
+                  not root.btn_open.disabled and not root.btn_share.disabled)
+            check("导出无报错", not any("导出失败" in t for t in toasts), str(toasts))
+
+            # 6. 打开 / 分享 (电脑降级路径)
+            toasts.clear()
+            root._open_pdf("view")
+            root._open_pdf("share")
+            check("打开/分享无报错", not any("失败" in t for t in toasts),
+                  str(toasts))
+            check("打开/分享均有反馈", len(toasts) >= 2, str(toasts))
+
+            # 6b. 用模拟的 Java 运行时跑一遍安卓分支, 确认 Build.VERSION 报错已消除
+            import types
+            fake = types.ModuleType("jnius")
+
+            class _FakeJava:
+                def __init__(self, **kw):
+                    self.__dict__.update(kw)
+
+                def __getattr__(self, k):
+                    return _FakeJava()
+
+                def __call__(self, *a, **k):
+                    return _FakeJava()
+
+                def __int__(self):
+                    return 33
+
+            fake.autoclass = lambda name: _FakeJava()
+            sys.modules["jnius"] = fake
+            try:
+                toasts.clear()
+                root._open_pdf("view")
+                root._open_pdf("share")
+                check("安卓分支打开/分享无报错",
+                      not any("失败" in t for t in toasts), str(toasts))
+                import ast
+                with open(os.path.join(BASE_DIR, "main.py"), encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                bad_version = [
+                    n for n in ast.walk(tree)
+                    if isinstance(n, ast.Attribute) and n.attr == "VERSION"
+                    and isinstance(n.value, ast.Name) and n.value.id == "Build"
+                ]
+                strings = [
+                    n.value for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                ]
+                check("已改用 Build$VERSION 读取系统版本",
+                      not bad_version and "android.os.Build$VERSION" in strings)
+            finally:
+                sys.modules.pop("jnius", None)
+
+            # 7. 一键清空 / 恢复默认
+            root._clear_all()
+            check("一键清空生效",
+                  root.board_inputs["cd"].text == "0" and
+                  root.result_labels["L"].text == "—" and
+                  root.btn_pdf.disabled)
+            root._restore_defaults()
+            check("恢复默认生效",
+                  root.seal_spinners["horizontal"].text == "网纹" and
+                  "此图仅为参考示意图" in root.edit_remark.text)
+
+            # 8. Tab 焦点链
+            root._focus_next(root.board_inputs["cd"])
+            check("Tab 焦点链可用", root.board_inputs["kd"].focus is True)
+
+            # 9. 界面截图
+            root._toast = orig_toast
+            os.environ.pop("PILLOW_DESKTOP_DRY_RUN", None)
+            check("窗口渲染可用",
+                  Window.size[0] > 0 and Window.size[1] > 0 and
+                  root.canvas is not None,
+                  "窗口=%s" % (Window.size,))
+        except Exception:
+            traceback.print_exc()
+            check("自检过程无异常", False, "见控制台 traceback")
+        finally:
+            root._toast = orig_toast
+            os.environ.pop("PILLOW_DESKTOP_DRY_RUN", None)
+            passed = sum(1 for _, ok, _ in rows if ok)
+            total = len(rows)
+            log = os.path.join(OUTPUT_DIR, "桌面模拟结果.txt")
+            try:
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write("枕包尺寸计算 安卓版 - 电脑模拟运行\n")
+                    f.write("时间: %s\n" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                    f.write("结果: %d/%d 通过\n\n" % (passed, total))
+                    for name, ok, extra in rows:
+                        f.write("%s %s %s\n" %
+                                ("[PASS]" if ok else "[FAIL]", name, extra))
+            except Exception:
+                pass
+            print("SELFTEST RESULT: %d/%d" % (passed, total), flush=True)
+            Clock.schedule_once(lambda *a: self.stop(), 1.0)
 
 
 if __name__ == "__main__":
