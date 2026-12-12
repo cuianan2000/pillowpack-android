@@ -47,9 +47,7 @@ jobs:
           key: buildozer-local-${{ runner.os }}-${{ hashFiles('buildozer.spec', '*.py') }}
           restore-keys: buildozer-local-${{ runner.os }}-
 
-      - name: 预下载 SDK/NDK 并接受许可
-        run: buildozer -v android p4a -- --help
-
+      
       - name: 构建 APK（debug）
         run: buildozer -v android debug
 
