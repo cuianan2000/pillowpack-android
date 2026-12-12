@@ -156,6 +156,9 @@ jobs:
                   ).replace(
                       "host_recipe = Recipe.get_recipe('hostpython3', ctx)",
                       'host_recipe = None  # patched: use system pip, avoid broken Python 3.14 venv',
+                  ).replace(
+                      'host_python = sh.Command(ctx.hostpython)',
+                      'host_python = sh.Command(sys.executable)  # patched: build venv with working system Python',
                   )
                   if new != src:
                       with open(path, 'w', encoding='utf-8') as f:
