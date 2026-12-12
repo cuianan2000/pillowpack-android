@@ -180,10 +180,10 @@ jobs:
         run: |
           python - <<'PYEOF'
           import os, glob, shutil
-          # buildozer 通过 pip 安装的 pythonforandroid 包运行，不是 .buildozer 下的源码目录
-          import pythonforandroid
-          real = os.path.dirname(pythonforandroid.__file__)
-          print('real p4a package:', real)
+          # buildozer 用 PYTHONPATH 指向全局缓存里的 p4a 源码（~/.buildozer/android/platform）
+          real = os.path.expanduser('~/.buildozer/android/platform/python-for-android')
+          print('real p4a package:', real, 'exists:', os.path.isdir(real))
+          assert os.path.isdir(real), 'p4a source dir not found in global cache'
           patched = []
           for path in glob.glob(os.path.join(real, '**', '*.py'), recursive=True):
               with open(path, encoding='utf-8') as f:
