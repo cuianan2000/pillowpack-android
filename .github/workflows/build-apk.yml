@@ -126,6 +126,28 @@ jobs:
           key: buildozer-local-${{ runner.os }}-${{ hashFiles('buildozer.spec', '*.py') }}
           restore-keys: buildozer-local-${{ runner.os }}-
 
+      - name: 修复 p4a 在 Python 3.14 下升级 pip 失败
+        run: |
+          python - <<'PYEOF'
+          import os, subprocess
+          root = os.path.join('.buildozer', 'android', 'platform', 'python-for-android')
+          if not os.path.isdir(root):
+              os.makedirs(os.path.dirname(root), exist_ok=True)
+              subprocess.check_call([
+                  'git', 'clone', '-b', 'master', '--single-branch',
+                  'https://github.com/kivy/python-for-android.git', root,
+              ])
+          path = os.path.join(root, 'pythonforandroid', 'pythonpackage.py')
+          with open(path, encoding='utf-8') as f:
+              src = f.read()
+          old = '"install", "-U", "pip", "wheel",'
+          new = '"install", "pip==25.2", "wheel",'
+          assert old in src, 'p4a pip patch target not found'
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(src.replace(old, new, 1))
+          print('patched p4a to pin pip==25.2 for Python 3.14 venv')
+          PYEOF
+
       - name: 构建 APK（debug）
         run: buildozer -v android debug
 
