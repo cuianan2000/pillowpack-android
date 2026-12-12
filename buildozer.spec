@@ -3,15 +3,16 @@ title = 枕包尺寸计算
 package.name = pillowpack
 package.domain = org.local.pillowpack
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas,json,ttf,txt,tcc,otf
+source.include_exts = py,png,jpg,kv,atlas,json,ttf,txt,tcc,otf,afm,pfb
 version = 1.0.1
 
 # 依赖：
-#   - reportlab 不写版本号！p4a 有自己的 reportlab recipe（固定 hg 版本 + freetype 补丁），
-#     写 reportlab==5.0.0 会让 p4a 找不到匹配版本而构建失败。
-#   - Pillow 用 recipe 目录名（大写 P）。
-#   - kivy 用 p4a 自带 recipe，写死 stable 更稳；如要指定版本可写 kivy==2.3.2。
-requirements = python3,kivy,reportlab,Pillow
+#   - reportlab 4.2.5 已把纯 Python 源码随项目放在 ./reportlab 目录，
+#     不再交给 p4a recipe 下载（hg.reportlab.com 现在返回 403，必然构建失败）。
+#     版本纯 Python 安装即可，不需要 C 扩展。
+#   - Pillow 必须保留：reportlab.lib.utils 顶层就 import PIL.Image，缺了运行时报错。
+#   - kivy 用 p4a 自带 recipe，写死 stable 更稳。
+requirements = python3,kivy,Pillow
 
 # 需要打包进去的资源目录（中文字体 simhei.ttf 在此）
 source.include_dirs = fonts
@@ -44,9 +45,8 @@ orientation = portrait
 icon.filename =
 presplash.filename =
 
-# p4a 参数：给 reportlab recipe 的字体下载留足超时；挂墙环境可打开下方镜像
+# 说明：PDF 导出使用项目内自带的 reportlab（纯 Python），不依赖外部下载。
 # p4a.extra_args = --window
-# 国内网络若 hg.reportlab.com / pfbfer 字体下载失败，可尝试挂代理后重试。
 
 [buildozer]
 log_level = 2

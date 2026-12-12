@@ -1,0 +1,18 @@
+# 本地构建产物（云端重新构建，不需要上传）
+.buildozer/
+bin/
+output/
+__pycache__/
+*.pyc
+.kivy_home/
+
+# 遗留调试脚本
+_debug*.py
+_diag*.py
+_test*.py
+_fix_title.py
+build_apk.sh
+
+# 系统文件
+.DS_Store
+Thumbs.db
