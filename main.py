@@ -519,7 +519,7 @@ class MainScreen(BoxLayout):
             self._toast("导出失败: " + str(e))
 
     def _open_pdf(self, mode):
-        """用系统应用打开或分享刚导出的 PDF（Android 用 FileProvider 授权）。"""
+        """把 PDF 放进系统 Download 并用系统应用打开/分享，文件管理器也能直接看到。"""
         if not self.current_pdf or not os.path.isfile(self.current_pdf):
             self._toast("请先导出 PDF")
             return
@@ -528,15 +528,31 @@ class MainScreen(BoxLayout):
 
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Intent = autoclass("android.content.Intent")
-            File = autoclass("java.io.File")
-            FileProvider = autoclass("androidx.core.content.FileProvider")
+            Uri = autoclass("android.net.Uri")
+            Build = autoclass("android.os.Build")
             context = PythonActivity.mActivity
 
-            uri = FileProvider.getUriForFile(
-                context,
-                context.getPackageName() + ".fileprovider",
-                File(self.current_pdf),
-            )
+            if Build.VERSION.SDK_INT >= 29:
+                MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
+                ContentValues = autoclass("android.content.ContentValues")
+                values = ContentValues()
+                values.put("_display_name", os.path.basename(self.current_pdf))
+                values.put("_mime_type", "application/pdf")
+                values.put("relative_path", "Download/")
+                uri = context.getContentResolver().insert(
+                    MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+                out = context.getContentResolver().openOutputStream(uri)
+                with open(self.current_pdf, "rb") as f:
+                    while True:
+                        chunk = f.read(64 * 1024)
+                        if not chunk:
+                            break
+                        out.write(bytearray(chunk))
+                out.close()
+            else:
+                File = autoclass("java.io.File")
+                uri = Uri.fromFile(File(self.current_pdf))
+
             if mode == "view":
                 intent = Intent(Intent.ACTION_VIEW)
                 intent.setDataAndType(uri, "application/pdf")
@@ -548,6 +564,8 @@ class MainScreen(BoxLayout):
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
+            if Build.VERSION.SDK_INT >= 29:
+                self._toast("PDF 已同时保存到系统「下载」目录")
         except Exception as e:
             traceback.print_exc()
             self._toast("打开/分享失败: " + str(e))

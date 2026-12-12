@@ -83,35 +83,6 @@ jobs:
           print('patched buildozer android.py to skip prerelease build-tools')
           PYEOF
 
-      - name: 让 buildozer 支持注入 application Manifest
-        run: |
-          python - <<'PYEOF'
-          import os, buildozer
-          path = os.path.join(os.path.dirname(buildozer.__file__), 'targets', 'android.py')
-          with open(path, encoding='utf-8') as f:
-              src = f.read()
-          anchor_lines = [
-          "        if extra_manifest_application_arguments:",
-          "            cmd.append('--extra-manifest-application-arguments')",
-          "            cmd.append('{}'.format(open(extra_manifest_application_arguments, 'rt').read()))",
-          ]
-          anchor = "\n".join(anchor_lines) + "\n"
-          add_lines = [
-          "",
-          "        # support for extra-manifest-application-xml",
-          "        extra_manifest_application_xml = self.buildozer.config.getdefault(",
-          "            'app', 'android.extra_manifest_application_xml', '')",
-          "        if extra_manifest_application_xml:",
-          "            cmd.append('--extra-manifest-application-xml')",
-          "            cmd.append('{}'.format(open(extra_manifest_application_xml, 'rt').read()))",
-          ]
-          addition = anchor + "\n".join(add_lines) + "\n"
-          assert anchor in src, 'manifest patch target not found'
-          with open(path, 'w', encoding='utf-8') as f:
-              f.write(src.replace(anchor, addition, 1))
-          print('patched buildozer android.py to support application manifest xml')
-          PYEOF
-
       - name: 缓存 Buildozer 全局目录（SDK/NDK，加速后续构建）
         uses: actions/cache@v4
         with:
@@ -125,56 +96,6 @@ jobs:
           path: .buildozer
           key: buildozer-local-${{ runner.os }}-${{ hashFiles('buildozer.spec', '*.py') }}
           restore-keys: buildozer-local-${{ runner.os }}-
-
-      - name: 修复 p4a 在 Python 3.14 下升级 pip 失败
-        run: |
-          python - <<'PYEOF'
-          import os, subprocess
-          root = os.path.join('.buildozer', 'android', 'platform', 'python-for-android')
-          if not os.path.isdir(root):
-              os.makedirs(os.path.dirname(root), exist_ok=True)
-              subprocess.check_call([
-                  'git', 'clone', '-b', 'master', '--single-branch',
-                  'https://github.com/kivy/python-for-android.git', root,
-              ])
-          changed = []
-          for dirpath, _, filenames in os.walk(root):
-              for filename in filenames:
-                  if not filename.endswith('.py'):
-                      continue
-                  path = os.path.join(dirpath, filename)
-                  with open(path, encoding='utf-8') as f:
-                      src = f.read()
-                  new = src.replace(
-                      'pip install -U pip', 'pip install pip==25.2'
-                  ).replace(
-                      '"install", "-U", "pip", "wheel",',
-                      '"install", "pip==25.2", "wheel",',
-                  ).replace(
-                      'host_recipe = Recipe.get_recipe("hostpython3", ctx)',
-                      'host_recipe = None  # patched: use system pip, avoid broken Python 3.14 venv',
-                  ).replace(
-                      "host_recipe = Recipe.get_recipe('hostpython3', ctx)",
-                      'host_recipe = None  # patched: use system pip, avoid broken Python 3.14 venv',
-                  ).replace(
-                      'host_python = sh.Command(ctx.hostpython)',
-                      'host_python = sh.Command(sys.executable)  # patched: build venv with working system Python',
-                  ).replace(
-                      'venv/bin/pip', 'pip'
-                  )
-                  # 再按行兜底：有些版本该行带额外空格/注释，整串替换会漏掉
-                  lines = new.splitlines()
-                  for i, line in enumerate(lines):
-                      if 'host_python = sh.Command(ctx.hostpython)' in line:
-                          indent = line[:len(line) - len(line.lstrip())]
-                          lines[i] = indent + 'host_python = sh.Command(sys.executable)  # patched'
-                  new = "\n".join(lines) + "\n"
-                  if new != src:
-                      with open(path, 'w', encoding='utf-8') as f:
-                          f.write(new)
-                      changed.append(path)
-          print('patched p4a pip upgrade in:', changed)
-          PYEOF
 
       - name: 构建 APK（debug）
         run: buildozer -v android debug

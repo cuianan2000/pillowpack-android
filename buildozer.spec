@@ -20,11 +20,6 @@ source.include_dirs = fonts
 source.exclude_dirs = .buildozer,bin,output,__pycache__,.kivy_home
 source.exclude_files = _debug2.py,_debug3.py,_debug_font.py,_diag.py,_diag2.py,_fix_title.py,_test_direct.py,_test_path.py,build_apk.sh,构建说明.md
 
-# 让系统能打开/分享 App 私有目录里的 PDF（FileProvider）
-android.res_xml = file_paths.xml
-android.extra_manifest_application_xml = file_provider.xml
-android.gradle_dependencies = androidx.core:core:1.13.1
-
 # 入口脚本
 entrypoint = main.py
 
