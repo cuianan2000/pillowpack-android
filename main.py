@@ -14,6 +14,10 @@ import subprocess
 import traceback
 from datetime import datetime
 
+# 必须与 buildozer.spec 的 version 一致。
+# 标题栏会显示它 —— 装上 APK 后一眼就能确认手机里跑的是不是这一版代码。
+APP_VERSION = "2.0.0"
+
 # ========== 路径设置 ==========
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -170,6 +174,15 @@ class CSpinner(Button):
         self._options_popup = None
         self.bind(on_release=self._show_options)
 
+    def on_touch_down(self, touch):
+        """兜底：部分安卓机上 Button.on_release 不上抛，导致下拉「点不开」。
+        这里在按下且命中控件时直接展开，不依赖 on_release 事件链。
+        """
+        if self.collide_point(*touch.pos):
+            self._show_options()
+            return True
+        return super().on_touch_down(touch)
+
     def _show_options(self, *args):
         if not self.values:
             return
@@ -313,8 +326,10 @@ class MainScreen(BoxLayout):
             self._hdr_rect = Rectangle(pos=header.pos, size=header.size)
         header.bind(pos=lambda o, v: setattr(self._hdr_rect, "pos", v),
                     size=lambda o, v: setattr(self._hdr_rect, "size", v))
-        header.add_widget(CLabel(text="枕包尺寸计算", font_size="20sp", bold=True,
-                                 color=C_WHITE, size_hint_x=1))
+        header.add_widget(CLabel(text="枕包尺寸计算  v" + APP_VERSION,
+                                 font_size="17sp", bold=True,
+                                 color=C_WHITE, size_hint_x=1,
+                                 halign="left"))
         btn_settings = CButton(text="设置", size_hint_x=None, width=dp(70),
                                font_size="15sp", background_color=(1, 1, 1, 0.18))
         btn_settings.bind(on_release=self._open_settings)
@@ -670,8 +685,14 @@ class MainScreen(BoxLayout):
     def _open_pdf(self, mode):
         """打开 / 分享 PDF。
 
-        安卓: 写入系统「下载」(MediaStore) 后用 Intent 打开或分享。
-        电脑: 用系统默认程序打开 / 定位到文件夹, 保证桌面也能完整验证流程。
+        安卓: 优先写入系统「下载」(MediaStore) 再用 Intent 打开/分享；
+              失败自动降级到应用外部目录, 并给出具体失败原因。
+        电脑: 用系统默认程序打开 / 定位到文件夹。
+
+        彻底不再读取系统版本类（连嵌套类写法也不用）——
+        pyjnius 在不同 p4a/安卓版本上对该嵌套类的解析不一致,
+        旧写法会报「Build 类没有 VERSION 属性」。
+        这里不判断 SDK 版本, 直接尝试现代 API, 失败就降级, 更稳也更简单。
         """
         if not self.current_pdf or not os.path.isfile(self.current_pdf):
             self._toast("请先导出 PDF")
@@ -679,47 +700,79 @@ class MainScreen(BoxLayout):
         if not self._is_android():
             self._desktop_open_pdf(mode)
             return
+
+        fname = os.path.basename(self.current_pdf)
+        uri = None
+        saved_to = ""
+        problems = []
+
         try:
             from jnius import autoclass
-
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Intent = autoclass("android.content.Intent")
             context = PythonActivity.mActivity
+        except Exception as e:
+            traceback.print_exc()
+            self._toast("无法连接安卓运行时: " + str(e))
+            return
 
-            # VERSION 是 Build 里的静态嵌套类, pyjnius 必须用 $ 引用。
-            # 直接写 Build.VERSION 会报:
-            #   type object 'android.os.Build' has no attribute 'VERSION'
+        # 路径 1: MediaStore.Downloads（Android 10+ 标准做法）
+        try:
+            MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
+            ContentValues = autoclass("android.content.ContentValues")
+            values = ContentValues()
+            values.put("_display_name", fname)
+            values.put("_mime_type", "application/pdf")
+            values.put("relative_path", "Download/")
+            resolver = context.getContentResolver()
+            candidate = resolver.insert(
+                MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+            if candidate is None:
+                raise RuntimeError("insert 返回空 URI")
+            out = resolver.openOutputStream(candidate)
+            if out is None:
+                raise RuntimeError("openOutputStream 返回空")
             try:
-                sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
-            except Exception:
-                sdk = 29  # 取不到版本时按现代设备处理, 一律走 MediaStore
+                with open(self.current_pdf, "rb") as f:
+                    while True:
+                        chunk = f.read(64 * 1024)
+                        if not chunk:
+                            break
+                        # pyjnius 的 OutputStream.write 需要 byte[], bytearray 最稳
+                        out.write(bytearray(chunk))
+            finally:
+                out.close()
+            uri, saved_to = candidate, "系统「下载」目录"
+        except Exception as e:
+            problems.append("写入下载目录: %s" % e)
 
-            if sdk >= 29:
-                MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
-                ContentValues = autoclass("android.content.ContentValues")
-                values = ContentValues()
-                values.put("_display_name", os.path.basename(self.current_pdf))
-                values.put("_mime_type", "application/pdf")
-                values.put("relative_path", "Download/")
-                resolver = context.getContentResolver()
-                uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
-                if uri is None:
-                    raise RuntimeError("系统「下载」目录写入失败")
-                out = resolver.openOutputStream(uri)
-                try:
-                    with open(self.current_pdf, "rb") as f:
-                        while True:
-                            chunk = f.read(64 * 1024)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                finally:
-                    out.close()
-            else:
+        # 路径 2: 降级 —— 复制到应用外部专属目录（不需权限），用文件 URI 尝试
+        if uri is None:
+            try:
                 File = autoclass("java.io.File")
                 Uri = autoclass("android.net.Uri")
-                uri = Uri.fromFile(File(self.current_pdf))
+                ext = context.getExternalFilesDir(None)
+                if ext is None:
+                    raise RuntimeError("外部目录不可用")
+                dest = File(ext, fname)
+                with open(self.current_pdf, "rb") as src, \
+                        open(dest.getAbsolutePath(), "wb") as dst:
+                    while True:
+                        chunk = src.read(64 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                uri = Uri.fromFile(dest)
+                saved_to = dest.getAbsolutePath()
+            except Exception as e:
+                problems.append("复制到应用目录: %s" % e)
 
+        if uri is None:
+            self._toast("无法准备 PDF 文件: " + "；".join(problems))
+            return
+
+        # 调起 Intent
+        try:
+            Intent = autoclass("android.content.Intent")
             if mode == "view":
                 intent = Intent(Intent.ACTION_VIEW)
                 intent.setDataAndType(uri, "application/pdf")
@@ -735,11 +788,12 @@ class MainScreen(BoxLayout):
                 chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 intent = chooser
             context.startActivity(intent)
-            self._toast("已打开 PDF，文件同时保存在系统「下载」目录"
-                        if sdk >= 29 else "已打开 PDF")
+            label = "打开" if mode == "view" else "分享"
+            self._toast("%s成功，PDF 已保存到 %s" % (label, saved_to))
         except Exception as e:
             traceback.print_exc()
-            self._toast("打开/分享失败: " + str(e))
+            self._toast("调起%s失败: %s（文件已保存到 %s）" %
+                        ("打开" if mode == "view" else "分享", e, saved_to))
 
     def _desktop_open_pdf(self, mode):
         """电脑调试时的等效行为（无 jnius）。"""
@@ -911,7 +965,7 @@ class MainScreen(BoxLayout):
 
 # ========== App 入口 ==========
 class PillowPackApp(App):
-    title = "枕包尺寸计算"
+    title = "枕包尺寸计算 v" + APP_VERSION
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -984,6 +1038,10 @@ class PillowPackApp(App):
             check("界面已构建", root._built and len(root.children) >= 3,
                   "根控件子级=%d" % len(root.children))
             check("中文字体已注册", CHINESE_FONT == "ChineseFont", CHINESE_FONT)
+            check("标题栏显示版本号",
+                  any(APP_VERSION in getattr(w, "text", "")
+                      for w in root.walk()),
+                  "APP_VERSION=" + APP_VERSION)
 
             # 2. 封合样式下拉: 能点开、选项可见、能选中
             sp = root.seal_spinners["horizontal"]
@@ -992,6 +1050,16 @@ class PillowPackApp(App):
             sp.dispatch("on_release")
             p = sp._options_popup
             check("点击后下拉弹出", p is not None and p.parent is not None)
+            # 2a. 真机兜底路径：直接按下控件，不依赖 Button.on_release
+            if p is not None:
+                p.dismiss()
+
+            class _Touch:
+                pos = (sp.center_x, sp.center_y)
+
+            sp.on_touch_down(_Touch())
+            p = sp._options_popup
+            check("按下事件可直接展开下拉", p is not None)
             if p is not None:
                 opts = []
 
@@ -1061,7 +1129,7 @@ class PillowPackApp(App):
                   str(toasts))
             check("打开/分享均有反馈", len(toasts) >= 2, str(toasts))
 
-            # 6b. 用模拟的 Java 运行时跑一遍安卓分支, 确认 Build.VERSION 报错已消除
+            # 6b. 用模拟的 Java 运行时跑一遍安卓分支, 确认不再依赖系统版本类
             import types
             fake = types.ModuleType("jnius")
 
@@ -1098,8 +1166,16 @@ class PillowPackApp(App):
                     n.value for n in ast.walk(tree)
                     if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 ]
-                check("已改用 Build$VERSION 读取系统版本",
-                      not bad_version and "android.os.Build$VERSION" in strings)
+                pdf_fn = next((n for n in ast.walk(tree)
+                               if isinstance(n, ast.FunctionDef)
+                               and n.name == "_open_pdf"), None)
+                pdf_strings = [
+                    n.value for n in ast.walk(pdf_fn)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                ] if pdf_fn else []
+                check("打开/分享已彻底不依赖系统版本类",
+                      pdf_fn is not None and not bad_version and
+                      not any("android.os.Build" in s for s in pdf_strings))
             finally:
                 sys.modules.pop("jnius", None)
 
