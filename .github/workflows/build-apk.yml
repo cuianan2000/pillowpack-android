@@ -83,6 +83,35 @@ jobs:
           print('patched buildozer android.py to skip prerelease build-tools')
           PYEOF
 
+      - name: 让 buildozer 支持注入 application Manifest
+        run: |
+          python - <<'PYEOF'
+          import os, buildozer
+          path = os.path.join(os.path.dirname(buildozer.__file__), 'targets', 'android.py')
+          with open(path, encoding='utf-8') as f:
+              src = f.read()
+          anchor_lines = [
+          "        if extra_manifest_application_arguments:",
+          "            cmd.append('--extra-manifest-application-arguments')",
+          "            cmd.append('{}'.format(open(extra_manifest_application_arguments, 'rt').read()))",
+          ]
+          anchor = "\n".join(anchor_lines) + "\n"
+          add_lines = [
+          "",
+          "        # support for extra-manifest-application-xml",
+          "        extra_manifest_application_xml = self.buildozer.config.getdefault(",
+          "            'app', 'android.extra_manifest_application_xml', '')",
+          "        if extra_manifest_application_xml:",
+          "            cmd.append('--extra-manifest-application-xml')",
+          "            cmd.append('{}'.format(open(extra_manifest_application_xml, 'rt').read()))",
+          ]
+          addition = anchor + "\n".join(add_lines) + "\n"
+          assert anchor in src, 'manifest patch target not found'
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(src.replace(anchor, addition, 1))
+          print('patched buildozer android.py to support application manifest xml')
+          PYEOF
+
       - name: 缓存 Buildozer 全局目录（SDK/NDK，加速后续构建）
         uses: actions/cache@v4
         with:

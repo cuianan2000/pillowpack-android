@@ -257,12 +257,22 @@ class MainScreen(BoxLayout):
         btn_calc = CButton(text="计算", font_size="17sp", bold=True,
                            background_color=C_BTN_CALC)
         btn_calc.bind(on_release=self._calculate)
-        btn_pdf = CButton(text="导出PDF", font_size="16sp",
+        btn_pdf = CButton(text="导出PDF", font_size="14sp",
                           background_color=C_BTN_PDF, disabled=True)
         btn_pdf.bind(on_release=self._export_pdf)
         self.btn_pdf = btn_pdf
+        btn_open = CButton(text="打开", font_size="14sp",
+                           background_color=C_ACCENT, disabled=True)
+        btn_open.bind(on_release=lambda b: self._open_pdf("view"))
+        self.btn_open = btn_open
+        btn_share = CButton(text="分享", font_size="14sp",
+                            background_color=C_OK, disabled=True)
+        btn_share.bind(on_release=lambda b: self._open_pdf("share"))
+        self.btn_share = btn_share
         btn_bar.add_widget(btn_calc)
         btn_bar.add_widget(btn_pdf)
+        btn_bar.add_widget(btn_open)
+        btn_bar.add_widget(btn_share)
         self.add_widget(btn_bar)
 
         # 4. 状态栏
@@ -501,10 +511,46 @@ class MainScreen(BoxLayout):
             path = os.path.join(OUTPUT_DIR, name)
             draw_drawing(path, self.current_params, self.current_result, self.cfg)
             self.current_pdf = path
-            self._toast("PDF 已生成:\n" + path)
+            self.btn_open.disabled = False
+            self.btn_share.disabled = False
+            self._toast("PDF 已生成，可点「打开」查看或「分享」转发")
         except Exception as e:
             traceback.print_exc()
             self._toast("导出失败: " + str(e))
+
+    def _open_pdf(self, mode):
+        """用系统应用打开或分享刚导出的 PDF（Android 用 FileProvider 授权）。"""
+        if not self.current_pdf or not os.path.isfile(self.current_pdf):
+            self._toast("请先导出 PDF")
+            return
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            File = autoclass("java.io.File")
+            FileProvider = autoclass("androidx.core.content.FileProvider")
+            context = PythonActivity.mActivity
+
+            uri = FileProvider.getUriForFile(
+                context,
+                context.getPackageName() + ".fileprovider",
+                File(self.current_pdf),
+            )
+            if mode == "view":
+                intent = Intent(Intent.ACTION_VIEW)
+                intent.setDataAndType(uri, "application/pdf")
+            else:
+                intent = Intent(Intent.ACTION_SEND)
+                intent.setType("application/pdf")
+                intent.putExtra(Intent.EXTRA_STREAM, uri)
+                intent = Intent.createChooser(intent, "分享 PDF")
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        except Exception as e:
+            traceback.print_exc()
+            self._toast("打开/分享失败: " + str(e))
 
     # ===== 设置对话框 =====
     def _open_settings(self, btn):
