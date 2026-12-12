@@ -8,6 +8,9 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    # Gradle 8.14.x + Android Gradle Plugin 要求 Java 17；runner 默认 JAVA_HOME 是 Java 11，必须覆盖。
+    env:
+      JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
 
     steps:
       - name: 检出代码
