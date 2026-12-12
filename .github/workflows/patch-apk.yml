@@ -1,4 +1,4 @@
-name: 给已构建 APK 添加打开/分享 PDF
+name: 用已构建 APK 更新主程序并重新签名
 
 on:
   workflow_dispatch:
@@ -76,12 +76,12 @@ jobs:
             --out signed.apk patched_aligned.apk
           "$BT" verify --print-certs signed.apk
           mkdir -p out
-          cp signed.apk "out/枕包尺寸计算-打开分享版.apk"
+          cp signed.apk "out/枕包尺寸计算-新版UI.apk"
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
-          name: 枕包尺寸计算-打开分享版
+          name: 枕包尺寸计算-新版UI
           path: out/*.apk
           if-no-files-found: error
           retention-days: 30

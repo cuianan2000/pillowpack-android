@@ -109,6 +109,9 @@ C_BTN_PDF  = (0.85, 0.36, 0.28, 1)   # 导出按钮
 C_OK       = (0.16, 0.62, 0.36, 1)
 C_CANCEL   = (0.52, 0.56, 0.61, 1)
 C_RESET    = (0.85, 0.62, 0.16, 1)
+C_SPIN_BG  = (0.90, 0.95, 1.00, 1)   # 封合样式下拉框浅色底
+C_SPIN_OPT = (0.97, 0.99, 1.00, 1)   # 下拉选项浅色底
+C_TOAST_BG = (1, 1, 1, 1)            # 提示框白底
 
 
 # ========== 统一控件(保证中文字体 + 正确颜色) ==========
@@ -128,10 +131,26 @@ class CButton(Button):
         super().__init__(**kwargs)
 
 
+class CSpinnerOption(Button):
+    """下拉选项：浅色底 + 深色字，避免默认深灰底看不清。"""
+    def __init__(self, **kwargs):
+        kwargs.setdefault("font_name", CHINESE_FONT)
+        kwargs.setdefault("background_normal", "")
+        kwargs.setdefault("background_color", C_SPIN_OPT)
+        kwargs.setdefault("color", C_TEXT)
+        kwargs.setdefault("font_size", "14sp")
+        super().__init__(**kwargs)
+
+
 class CSpinner(Spinner):
     def __init__(self, **kwargs):
         kwargs.setdefault("font_name", CHINESE_FONT)
         kwargs.setdefault("color", C_TEXT)
+        # Kivy 默认 Spinner 用深灰 atlas 图作背景，配深色文字会看不清
+        kwargs.setdefault("background_normal", "")
+        kwargs.setdefault("background_down", "")
+        kwargs.setdefault("background_color", C_SPIN_BG)
+        kwargs.setdefault("option_cls", CSpinnerOption)
         super().__init__(**kwargs)
 
 
@@ -229,10 +248,14 @@ class MainScreen(BoxLayout):
                     size=lambda o, v: setattr(self._hdr_rect, "size", v))
         header.add_widget(CLabel(text="枕包尺寸计算", font_size="20sp", bold=True,
                                  color=C_WHITE, size_hint_x=1))
-        btn_settings = CButton(text="设置", size_hint_x=None, width=dp(76),
+        btn_settings = CButton(text="设置", size_hint_x=None, width=dp(70),
                                font_size="15sp", background_color=(1, 1, 1, 0.18))
         btn_settings.bind(on_release=self._open_settings)
         header.add_widget(btn_settings)
+        btn_quit = CButton(text="退出", size_hint_x=None, width=dp(70),
+                           font_size="15sp", background_color=(1, 1, 1, 0.18))
+        btn_quit.bind(on_release=self._quit)
+        header.add_widget(btn_quit)
         self.add_widget(header)
 
         # 2. 中部滚动区
@@ -251,9 +274,9 @@ class MainScreen(BoxLayout):
         scroll.add_widget(scroll_box)
         self.add_widget(scroll)
 
-        # 3. 底部按钮栏
+        # 3. 底部按钮栏（第一行功能，第二行清理/还原）
         btn_bar = BoxLayout(orientation="horizontal", size_hint_y=None,
-                            height=dp(58), spacing=dp(10))
+                            height=dp(52), spacing=dp(8))
         btn_calc = CButton(text="计算", font_size="17sp", bold=True,
                            background_color=C_BTN_CALC)
         btn_calc.bind(on_release=self._calculate)
@@ -269,11 +292,21 @@ class MainScreen(BoxLayout):
                             background_color=C_OK, disabled=True)
         btn_share.bind(on_release=lambda b: self._open_pdf("share"))
         self.btn_share = btn_share
-        btn_bar.add_widget(btn_calc)
-        btn_bar.add_widget(btn_pdf)
-        btn_bar.add_widget(btn_open)
-        btn_bar.add_widget(btn_share)
+        for b in (btn_calc, btn_pdf, btn_open, btn_share):
+            btn_bar.add_widget(b)
         self.add_widget(btn_bar)
+
+        btn_bar2 = BoxLayout(orientation="horizontal", size_hint_y=None,
+                             height=dp(44), spacing=dp(8))
+        btn_clear = CButton(text="一键清空", font_size="15sp",
+                            background_color=C_CANCEL)
+        btn_clear.bind(on_release=self._clear_all)
+        btn_default = CButton(text="恢复默认", font_size="15sp",
+                              background_color=C_RESET)
+        btn_default.bind(on_release=self._restore_defaults)
+        btn_bar2.add_widget(btn_clear)
+        btn_bar2.add_widget(btn_default)
+        self.add_widget(btn_bar2)
 
         # 4. 状态栏
         self.status = CLabel(text="请填写药板参数后点击「计算」。",
@@ -346,8 +379,8 @@ class MainScreen(BoxLayout):
         grid = GridLayout(cols=2, size_hint_y=None, height=dp(160), spacing=dp(6))
         self.board_inputs = {}
         for label_text, key, default in [
-            ("长度 cd：", "cd", "98"), ("宽度 kd：", "kd", "70"),
-            ("高度 hd：", "hd", "11.9"), ("数量 sl：", "sl", "1"),
+            ("长度 cd：", "cd", "0"), ("宽度 kd：", "kd", "0"),
+            ("高度 hd：", "hd", "0"), ("数量 sl：", "sl", "1"),
         ]:
             grid.add_widget(FormLabel(text=label_text))
             inp = self._make_input(multiline=False, text=default, input_filter="float")
@@ -481,6 +514,47 @@ class MainScreen(BoxLayout):
             remark=self.edit_remark.text.strip(),
         )
 
+    # ===== 清空 / 还原 / 退出 =====
+    def _reset_inputs(self):
+        """清空全部输入、复选框与结果，数值参数回到初始值。"""
+        for inp in self.info_inputs.values():
+            inp.text = ""
+        self.cb_board.text = ""
+        for key, default in (("cd", "0"), ("kd", "0"), ("hd", "0"), ("sl", "1")):
+            self.board_inputs[key].text = default
+        self.chk_dryer.active = False
+        self.spin_hd1.text = "5"
+        self.chk_corner.active = False
+        for lbl in self.result_labels.values():
+            lbl.text = "—"
+        self.current_params = None
+        self.current_result = None
+        self.current_pdf = None
+        self.btn_pdf.disabled = True
+        self.btn_open.disabled = True
+        self.btn_share.disabled = True
+
+    def _clear_all(self, btn=None):
+        """一键清空：换一个药板时不用逐格删除。"""
+        self._reset_inputs()
+        self.status.text = "已清空，可重新输入"
+        self._toast("已清空所有输入")
+
+    def _restore_defaults(self, btn=None):
+        """恢复默认：含注意事项文字与封合样式。"""
+        self._reset_inputs()
+        self.edit_remark.text = self.cfg.get("remark") or "请确认药板规格无误后再生产"
+        self._refresh_style_spinners(first_run=True)
+        self.status.text = "已恢复默认值"
+        self._toast("已恢复默认：注意事项、封合样式和参数")
+
+    def _quit(self, btn=None):
+        try:
+            from kivy.app import App
+            App.get_running_app().stop()
+        except Exception:
+            os._exit(0)
+
     def _calculate(self, btn):
         p = self._collect_params()
         if p.cd <= 0 or p.kd <= 0 or p.hd <= 0:
@@ -583,10 +657,12 @@ class MainScreen(BoxLayout):
                      size=lambda o, v: setattr(self._set_bg, "size", v))
         content.add_widget(CLabel(text="系统设置", font_size="20sp", bold=True,
                                   color=C_ACCENT, size_hint_y=None, height=dp(34)))
-        content.add_widget(CLabel(
+        var_lbl = CLabel(
             text="计算顺序: L → W → zjs → L1 → W1 → H1 → W2\n"
                  "变量: cd(长) kd(宽) hd(高) sl(数量) hd1(干燥剂) h=hd*sl+hd1",
-            font_size="12sp", color=C_SUBTEXT, size_hint_y=None, height=dp(58)))
+            font_size="12sp", color=C_SUBTEXT, size_hint_y=None, height=dp(70))
+        var_lbl.bind(width=lambda o, v: setattr(var_lbl, "text_size", (v, None)))
+        content.add_widget(var_lbl)
 
         self.formula_edits = {}
         self.tol_edits = {}
@@ -595,21 +671,27 @@ class MainScreen(BoxLayout):
 
         for key in FORMULA_ORDER:
             info = cfg["formulas"][key]
-            fe = CTextInput(text=info["formula"], multiline=False, font_size="12sp",
-                            size_hint=(1, None), height=dp(40))
-            grid = GridLayout(cols=3, size_hint_y=None, height=dp(46), spacing=dp(4))
-            grid.add_widget(CLabel(text=info["name"], font_size="12sp",
-                                   size_hint_x=None, width=dp(128)))
-            grid.add_widget(fe)
-            tol_box = BoxLayout(orientation="horizontal", spacing=dp(2))
-            tol_box.add_widget(CLabel(text="公差", font_size="11sp",
-                                      size_hint_x=None, width=dp(32)))
+            # 上下两行：第一行名称+公差，第二行公式独占整行宽度并可自动换行，
+            # 避免三列布局把公式输入框挤窄导致长公式看不全。
+            item = BoxLayout(orientation="vertical", spacing=dp(2),
+                             size_hint_y=None, height=dp(86))
+            head = BoxLayout(orientation="horizontal", size_hint_y=None,
+                             height=dp(28), spacing=dp(6))
+            name_lbl = CLabel(text=info["name"], font_size="13sp",
+                              color=C_TITLE, halign="left")
+            name_lbl.bind(width=lambda o, v, l=name_lbl: setattr(l, "text_size", (v, None)))
+            head.add_widget(name_lbl)
+            head.add_widget(CLabel(text="公差", font_size="12sp",
+                                   size_hint_x=None, width=dp(36), color=C_SUBTEXT))
             te = CTextInput(text=str(cfg["tolerance"].get(key, 0)), multiline=False,
                             font_size="12sp", input_filter="int",
-                            size_hint_x=None, width=dp(48))
-            tol_box.add_widget(te)
-            grid.add_widget(tol_box)
-            scroll_inner.add_widget(grid)
+                            size_hint_x=None, width=dp(54))
+            head.add_widget(te)
+            fe = CTextInput(text=info["formula"], multiline=True, font_size="12sp",
+                            size_hint=(1, None), height=dp(56))
+            item.add_widget(head)
+            item.add_widget(fe)
+            scroll_inner.add_widget(item)
             self.formula_edits[key] = fe
             self.tol_edits[key] = te
 
@@ -627,9 +709,11 @@ class MainScreen(BoxLayout):
         round_box.add_widget(self.round_spinner)
         round_box.add_widget(Widget())
         content.add_widget(round_box)
-        content.add_widget(CLabel(text="round=四舍五入  ceil=向上取整  floor=向下取整",
-                                  font_size="10sp", color=C_SUBTEXT,
-                                  size_hint_y=None, height=dp(18)))
+        round_tip = CLabel(text="round=四舍五入  ceil=向上取整  floor=向下取整",
+                           font_size="11sp", color=C_SUBTEXT,
+                           size_hint_y=None, height=dp(24))
+        round_tip.bind(width=lambda o, v: setattr(round_tip, "text_size", (v, None)))
+        content.add_widget(round_tip)
 
         btn_row = BoxLayout(orientation="horizontal", size_hint_y=None,
                             height=dp(48), spacing=dp(8))
@@ -645,7 +729,9 @@ class MainScreen(BoxLayout):
 
         def on_ok(*a):
             for key in FORMULA_ORDER:
-                cfg["formulas"][key]["formula"] = self.formula_edits[key].text.strip()
+                # 多行显示可能带换行，保存时压成单行空白，保证公式可解析
+                cfg["formulas"][key]["formula"] = " ".join(
+                    self.formula_edits[key].text.split())
                 try:
                     cfg["tolerance"][key] = int(self.tol_edits[key].text)
                 except ValueError:
@@ -677,9 +763,24 @@ class MainScreen(BoxLayout):
         popup.open()
 
     def _toast(self, msg):
-        lbl = CLabel(text=msg, font_size="14sp", halign="center", valign="middle")
-        p = Popup(title="", content=lbl, size_hint=(None, None),
-                  size=(dp(360), dp(150)), auto_dismiss=True, separator_height=0)
+        """白底深字的提示框，避免 Popup 默认深灰底导致文字看不清。"""
+        box = BoxLayout(padding=dp(14))
+        with box.canvas.before:
+            Color(*C_TOAST_BG)
+            bg = Rectangle(pos=box.pos, size=box.size)
+        box.bind(pos=lambda o, v: setattr(bg, "pos", v),
+                 size=lambda o, v: setattr(bg, "size", v))
+        lbl = CLabel(text=msg, font_size="16sp", color=C_TEXT,
+                     halign="center", valign="middle")
+        lbl.bind(width=lambda o, v: setattr(lbl, "text_size", (v, None)))
+        box.add_widget(lbl)
+        p = Popup(title="", content=box, size_hint=(None, None),
+                  size=(dp(340), dp(140)), auto_dismiss=True, separator_height=0)
+        try:
+            p.background = ""
+            p.background_color = C_TOAST_BG
+        except Exception:
+            pass
         p.open()
         Clock.schedule_once(lambda *a: p.dismiss(), 2.5)
 
