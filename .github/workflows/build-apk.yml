@@ -33,6 +33,24 @@ jobs:
           # p4a 的 reportlab / pyjnius recipe 需要 Cython < 3
           python -m pip install "buildozer==1.6.0" "cython<3.0"
 
+      # Buildozer 1.6.0 会从 sdkmanager --list 挑版本号最大的 build-tools，
+      # 若最新是 38.0.0rc1 这类预发布版则装不上，导致 aidl 缺失、构建失败。
+      # 这里让它在挑选时跳过 rc/beta 等预发布版本。
+      - name: 修复 Buildozer 误选预发布 build-tools
+        run: |
+          python - <<'PYEOF'
+          import os, buildozer
+          path = os.path.join(os.path.dirname(buildozer.__file__), 'targets', 'android.py')
+          with open(path, encoding='utf-8') as f:
+              src = f.read()
+          old = "            version = package_name.split(';')[1]\n\n            build_tools_versions.append(parse(version))"
+          new = "            version = package_name.split(';')[1]\n\n            v = parse(version)\n            if v.is_prerelease:\n                continue\n            build_tools_versions.append(v)"
+          assert old in src, 'patch target not found'
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(src.replace(old, new, 1))
+          print('patched buildozer android.py to skip prerelease build-tools')
+          PYEOF
+
       - name: 缓存 Buildozer 全局目录（SDK/NDK，加速后续构建）
         uses: actions/cache@v4
         with:
@@ -47,7 +65,6 @@ jobs:
           key: buildozer-local-${{ runner.os }}-${{ hashFiles('buildozer.spec', '*.py') }}
           restore-keys: buildozer-local-${{ runner.os }}-
 
-      
       - name: 构建 APK（debug）
         run: buildozer -v android debug
 
