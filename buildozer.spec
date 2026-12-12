@@ -4,7 +4,11 @@ package.name = pillowpack
 package.domain = org.local.pillowpack
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf,txt,tcc,otf,afm,pfb
-version = 1.0.1
+# private_version 由 version 生成；p4a 用它比对 disk 上的 private.version，
+# 相同就跳过解压 private.tar —— 覆盖安装若不改版本号，手机会一直跑第一次解压的旧代码。
+# 每次发新版必须改这里（同时改 main.py 的 APP_VERSION）。
+version = 2.0.0
+android.numeric_version = 20261213
 
 # 依赖：
 #   - reportlab 4.2.5 已把纯 Python 源码随项目放在 ./reportlab 目录，
