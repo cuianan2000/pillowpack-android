@@ -57,14 +57,16 @@ jobs:
           APK=$(find _artifact -name '*.apk' -type f | head -1)
           if [ -z "$APK" ]; then echo "artifact 中没有 APK" >&2; exit 1; fi
           cp "$APK" "dist/枕包尺寸计算_正式版.apk"
-          sha256sum "dist/枕包尺寸计算_正式版.apk"
+          # 再存一份带版本标识的名字：避免手机下载目录里与旧版同名，用户拿错文件
+          cp "$APK" "dist/枕包尺寸计算_v2修复版.apk"
+          sha256sum dist/*.apk
           ls -lh dist/
 
       - name: 推送 APK 到仓库
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f dist/枕包尺寸计算_正式版.apk
+          git add -f dist/
           if git diff --cached --quiet; then
             echo "APK 与仓库中现有版本一致，无需提交"
           else
