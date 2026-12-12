@@ -176,6 +176,30 @@ jobs:
           print('patched p4a pip upgrade in:', changed)
           PYEOF
 
+      - name: 修复实际运行的 p4a 与缓存 venv
+        run: |
+          python - <<'PYEOF'
+          import os, glob, shutil
+          # buildozer 通过 pip 安装的 pythonforandroid 包运行，不是 .buildozer 下的源码目录
+          import pythonforandroid
+          real = os.path.dirname(pythonforandroid.__file__)
+          print('real p4a package:', real)
+          patched = []
+          for path in glob.glob(os.path.join(real, '**', '*.py'), recursive=True):
+              with open(path, encoding='utf-8') as f:
+                  src = f.read()
+              new = src.replace('pip install -U pip', 'pip install pip==25.2')
+              if new != src:
+                  with open(path, 'w', encoding='utf-8') as f:
+                      f.write(new)
+                  patched.append(path)
+          print('patched real p4a files:', patched)
+          # 缓存里由 Python 3.14 生成的 venv 中 pip 已损坏，删掉让 p4a 重建
+          for venv in glob.glob('.buildozer/android/platform/build-*/build/venv'):
+              shutil.rmtree(venv, ignore_errors=True)
+              print('removed broken cached venv:', venv)
+          PYEOF
+
       - name: 构建 APK（debug）
         run: buildozer -v android debug
 
