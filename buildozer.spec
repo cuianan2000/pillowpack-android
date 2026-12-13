@@ -8,8 +8,8 @@ source.include_exts = py,png,jpg,kv,atlas,json,ttf,txt,tcc,otf,afm,pfb
 # 装上后可直接确认手机里跑的是哪一版代码。（查 p4a 源码：private_version
 # = sha1(version + numeric_version + 时间戳)，含时间戳，每次构建本就不同；
 # 改版本号主要用于「可自证」，并非覆盖安装不刷新代码的硬性要求。）
-version = 2.0.1
-android.numeric_version = 20261214
+version = 2.0.2
+android.numeric_version = 20261215
 
 # 依赖：
 #   - reportlab 4.2.5 已把纯 Python 源码随项目放在 ./reportlab 目录，
