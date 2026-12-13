@@ -16,7 +16,7 @@ from datetime import datetime
 
 # 必须与 buildozer.spec 的 version 一致。
 # 标题栏会显示它 —— 装上 APK 后一眼就能确认手机里跑的是不是这一版代码。
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 # ========== 路径设置 ==========
 if getattr(sys, "frozen", False):
@@ -683,16 +683,22 @@ class MainScreen(BoxLayout):
             return False
 
     def _open_pdf(self, mode):
-        """打开 / 分享 PDF。
+        """打开 / 分享 PDF（依据 2026-12-13 真机报错重写）。
 
-        安卓: 优先写入系统「下载」(MediaStore) 再用 Intent 打开/分享；
-              失败自动降级到应用外部目录, 并给出具体失败原因。
+        真机两个报错及根因:
+          1) android.os.FileUriExposedException "exposed beyond app through
+             Intent.getData()" —— 旧降级路径用 Uri.fromFile 生成 file:// URI。
+             Android 7 (API 24) 起禁止把 file:// 通过 Intent 暴露给其它应用。
+          2) "Invalid instance of 'android/net/Uri' passed for a
+             'java/lang/String'" —— pyjnius 把 putExtra(EXTRA_STREAM, uri)
+             解析到了 (String, String) 重载。
+          两者共同前提: MediaStore 写入一直失败才掉进降级路径；旧代码把列名
+          写成 "_mime_type"，标准列名是 "mime_type"（MediaColumns.MIME_TYPE）。
+
+        本版: 只使用 content:// URI，彻底删除 file:// 分支；列名修正；
+              EXTRA_STREAM 用 cast(Parcelable) / Bundle / ClipData 三重保障；
+              每一步失败都记录，最终提示可据此定位，不再笼统报错。
         电脑: 用系统默认程序打开 / 定位到文件夹。
-
-        彻底不再读取系统版本类（连嵌套类写法也不用）——
-        pyjnius 在不同 p4a/安卓版本上对该嵌套类的解析不一致,
-        旧写法会报「Build 类没有 VERSION 属性」。
-        这里不判断 SDK 版本, 直接尝试现代 API, 失败就降级, 更稳也更简单。
         """
         if not self.current_pdf or not os.path.isfile(self.current_pdf):
             self._toast("请先导出 PDF")
@@ -701,99 +707,174 @@ class MainScreen(BoxLayout):
             self._desktop_open_pdf(mode)
             return
 
+        label_cn = "打开" if mode == "view" else "分享"
         fname = os.path.basename(self.current_pdf)
-        uri = None
-        saved_to = ""
         problems = []
 
         try:
             from jnius import autoclass
+            try:
+                from jnius import cast as _jnius_cast
+            except Exception:
+                _jnius_cast = None
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
             context = PythonActivity.mActivity
         except Exception as e:
             traceback.print_exc()
             self._toast("无法连接安卓运行时: " + str(e))
             return
 
-        # 路径 1: MediaStore.Downloads（Android 10+ 标准做法）
         try:
-            MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
-            ContentValues = autoclass("android.content.ContentValues")
-            values = ContentValues()
-            values.put("_display_name", fname)
-            values.put("_mime_type", "application/pdf")
-            values.put("relative_path", "Download/")
-            resolver = context.getContentResolver()
-            candidate = resolver.insert(
-                MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
-            if candidate is None:
-                raise RuntimeError("insert 返回空 URI")
-            out = resolver.openOutputStream(candidate)
-            if out is None:
-                raise RuntimeError("openOutputStream 返回空")
-            try:
-                with open(self.current_pdf, "rb") as f:
-                    while True:
-                        chunk = f.read(64 * 1024)
-                        if not chunk:
-                            break
-                        # pyjnius 的 OutputStream.write 需要 byte[], bytearray 最稳
-                        out.write(bytearray(chunk))
-            finally:
-                out.close()
-            uri, saved_to = candidate, "系统「下载」目录"
+            with open(self.current_pdf, "rb") as f:
+                data = f.read()
         except Exception as e:
-            problems.append("写入下载目录: %s" % e)
-
-        # 路径 2: 降级 —— 复制到应用外部专属目录（不需权限），用文件 URI 尝试
-        if uri is None:
-            try:
-                File = autoclass("java.io.File")
-                Uri = autoclass("android.net.Uri")
-                ext = context.getExternalFilesDir(None)
-                if ext is None:
-                    raise RuntimeError("外部目录不可用")
-                dest = File(ext, fname)
-                with open(self.current_pdf, "rb") as src, \
-                        open(dest.getAbsolutePath(), "wb") as dst:
-                    while True:
-                        chunk = src.read(64 * 1024)
-                        if not chunk:
-                            break
-                        dst.write(chunk)
-                uri = Uri.fromFile(dest)
-                saved_to = dest.getAbsolutePath()
-            except Exception as e:
-                problems.append("复制到应用目录: %s" % e)
-
-        if uri is None:
-            self._toast("无法准备 PDF 文件: " + "；".join(problems))
+            self._toast("读取 PDF 失败: " + str(e))
             return
 
-        # 调起 Intent
+        def write_all(out, buf):
+            """向 Java OutputStream 写二进制，兼容 pyjnius 各版本对 byte[] 的转换。"""
+            errs = []
+            for n in range(3):
+                try:
+                    if n == 0:
+                        out.write(bytearray(buf))
+                    elif n == 1:
+                        out.write(buf)
+                    else:
+                        out.write(bytearray(buf), 0, len(buf))
+                    return
+                except Exception as exc:
+                    errs.append(str(exc))
+            raise RuntimeError("写入流失败: " + "；".join(errs))
+
+        # ===== 1. 准备 content:// URI =====
+        # 基址候选：优先 MediaStore.Downloads 常量；类不可用时直接 parse 标准地址。
+        bases = []
         try:
-            Intent = autoclass("android.content.Intent")
+            Downloads = autoclass("android.provider.MediaStore$Downloads")
+            bases.append(("MediaStore.Downloads", Downloads.EXTERNAL_CONTENT_URI))
+        except Exception as e:
+            problems.append("MediaStore$Downloads: %s" % e)
+        try:
+            bases.append(("content://media/external/downloads",
+                          Uri.parse("content://media/external/downloads")))
+        except Exception as e:
+            problems.append("Uri.parse: %s" % e)
+
+        uri, saved_to = None, ""
+        for base_label, base_uri in bases:
+            # 有些 ROM 的 MediaProvider 不接受 relative_path，故再试一次不带它的写法
+            for use_rel in (True, False):
+                try:
+                    ContentValues = autoclass("android.content.ContentValues")
+                    values = ContentValues()
+                    values.put("_display_name", fname)
+                    values.put("mime_type", "application/pdf")  # 标准列名
+                    if use_rel:
+                        values.put("relative_path", "Download/")
+                    resolver = context.getContentResolver()
+                    candidate = resolver.insert(base_uri, values)
+                    if candidate is None:
+                        raise RuntimeError("insert 返回空 URI")
+                    out = resolver.openOutputStream(candidate)
+                    if out is None:
+                        raise RuntimeError("openOutputStream 返回空")
+                    try:
+                        write_all(out, data)
+                    finally:
+                        out.close()
+                    uri, saved_to = candidate, "系统「下载」目录"
+                    break
+                except Exception as e:
+                    problems.append("%s%s: %s" %
+                                    (base_label, "" if use_rel else "(无子目录)", e))
+            if uri is not None:
+                break
+
+        # ===== 2. 拿不到 content:// 也绝不用 file:// =====
+        # Android 7+ 上 Uri.fromFile 必然触发 FileUriExposedException。
+        # 改为只保存副本 + 明确提示用文件管理器打开，保证不弹错误。
+        if uri is None:
+            path = ""
+            try:
+                File = autoclass("java.io.File")
+                ext = context.getExternalFilesDir(None)
+                if ext is not None:
+                    dest = File(ext, fname)
+                    with open(dest.getAbsolutePath(), "wb") as f:
+                        f.write(data)
+                    path = dest.getAbsolutePath()
+            except Exception as e:
+                problems.append("保存副本: %s" % e)
+            hint = "；".join(problems[-3:])[:160]
+            self._toast("无法写入系统下载目录。PDF 已存到：%s\n"
+                        "请用文件管理器打开/转发。\n原因：%s" %
+                        (path or "（副本保存失败）", hint))
+            return
+
+        # ===== 3. 调起 Intent =====
+        try:
+            flag_read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            flag_task = Intent.FLAG_ACTIVITY_NEW_TASK
             if mode == "view":
                 intent = Intent(Intent.ACTION_VIEW)
                 intent.setDataAndType(uri, "application/pdf")
             else:
                 intent = Intent(Intent.ACTION_SEND)
                 intent.setType("application/pdf")
-                intent.putExtra(Intent.EXTRA_STREAM, uri)
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                self._attach_stream(intent, uri, Intent, autoclass,
+                                    _jnius_cast, context, problems)
+            intent.addFlags(flag_read)
+            intent.addFlags(flag_task)
             if mode == "share":
                 chooser = Intent.createChooser(intent, "分享 PDF")
-                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                chooser.addFlags(flag_read)
+                chooser.addFlags(flag_task)
                 intent = chooser
             context.startActivity(intent)
-            label = "打开" if mode == "view" else "分享"
-            self._toast("%s成功，PDF 已保存到 %s" % (label, saved_to))
+            self._toast("%s成功，PDF 已保存到 %s" % (label_cn, saved_to))
         except Exception as e:
             traceback.print_exc()
-            self._toast("调起%s失败: %s（文件已保存到 %s）" %
-                        ("打开" if mode == "view" else "分享", e, saved_to))
+            hint = "；".join(problems[-2:])[:120]
+            self._toast("调起%s失败: %s%s" %
+                        (label_cn, e, ("（" + hint + "）") if hint else ""))
+
+    def _attach_stream(self, intent, uri, Intent, autoclass, cast_fn,
+                       context, problems):
+        """把 content:// Uri 放进 ACTION_SEND 的 EXTRA_STREAM。
+
+        pyjnius 的 putExtra 有多重载，真机上会把 Uri 误配到 (String, String)。
+        依次尝试 cast(Parcelable) → Bundle.putParcelable → 原始 putExtra；
+        并始终附加 ClipData（部分国产 App 从这里取附件）。
+        """
+        try:
+            ClipData = autoclass("android.content.ClipData")
+            clip = ClipData.newUri(context.getContentResolver(), "PDF", uri)
+            intent.setClipData(clip)
+        except Exception as e:
+            problems.append("ClipData: %s" % e)
+
+        if cast_fn is not None:
+            try:
+                intent.putExtra(Intent.EXTRA_STREAM,
+                                cast_fn("android.os.Parcelable", uri))
+                return
+            except Exception as e:
+                problems.append("putExtra(cast): %s" % e)
+        try:
+            Bundle = autoclass("android.os.Bundle")
+            bundle = Bundle()
+            bundle.putParcelable("android.intent.extra.STREAM", uri)
+            intent.putExtras(bundle)
+            return
+        except Exception as e:
+            problems.append("Bundle: %s" % e)
+        try:
+            intent.putExtra(Intent.EXTRA_STREAM, uri)
+        except Exception as e:
+            problems.append("putExtra: %s" % e)
 
     def _desktop_open_pdf(self, mode):
         """电脑调试时的等效行为（无 jnius）。"""
@@ -1156,15 +1237,12 @@ class PillowPackApp(App):
                       not any("失败" in t for t in toasts), str(toasts))
                 import ast
                 with open(os.path.join(BASE_DIR, "main.py"), encoding="utf-8") as f:
-                    tree = ast.parse(f.read())
+                    src_text = f.read()
+                tree = ast.parse(src_text)
                 bad_version = [
                     n for n in ast.walk(tree)
                     if isinstance(n, ast.Attribute) and n.attr == "VERSION"
                     and isinstance(n.value, ast.Name) and n.value.id == "Build"
-                ]
-                strings = [
-                    n.value for n in ast.walk(tree)
-                    if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 ]
                 pdf_fn = next((n for n in ast.walk(tree)
                                if isinstance(n, ast.FunctionDef)
@@ -1176,6 +1254,28 @@ class PillowPackApp(App):
                 check("打开/分享已彻底不依赖系统版本类",
                       pdf_fn is not None and not bad_version and
                       not any("android.os.Build" in s for s in pdf_strings))
+                # 本轮真机报错的回归保护（只看代码，不看 docstring）
+                a = src_text.index("    def _open_pdf(self, mode):")
+                b = src_text.index("    def _desktop_open_pdf", a)
+                pdf_src = src_text[a:b]
+                attach_fn = next((n for n in ast.walk(tree)
+                                  if isinstance(n, ast.FunctionDef)
+                                  and n.name == "_attach_stream"), None)
+                attach_src = ast.get_source_segment(src_text, attach_fn) or ""
+                check("已删除 file:// URI 降级路径",
+                      "uri = Uri.fromFile(" not in pdf_src and
+                      'Uri.parse("file:' not in pdf_src)
+                check("MediaStore 使用标准列名 mime_type",
+                      'values.put("mime_type", "application/pdf")' in pdf_src and
+                      'values.put("_mime_type"' not in pdf_src)
+                check("EXTRA_STREAM 有 cast/Bundle/ClipData 三重保障",
+                      attach_fn is not None and
+                      "_attach_stream" in pdf_src and
+                      all(k in attach_src for k in
+                          ("cast_fn", "Bundle", "ClipData", "putParcelable")))
+                check("已授权读取 URI 并写入下载目录",
+                      "FLAG_GRANT_READ_URI_PERMISSION" in pdf_src and
+                      "resolver.insert" in pdf_src)
             finally:
                 sys.modules.pop("jnius", None)
 
