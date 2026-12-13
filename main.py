@@ -16,7 +16,7 @@ from datetime import datetime
 
 # 必须与 buildozer.spec 的 version 一致。
 # 标题栏会显示它 —— 装上 APK 后一眼就能确认手机里跑的是不是这一版代码。
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 
 # ========== 路径设置 ==========
 if getattr(sys, "frozen", False):
@@ -829,10 +829,8 @@ class MainScreen(BoxLayout):
             intent.addFlags(flag_read)
             intent.addFlags(flag_task)
             if mode == "share":
-                chooser = Intent.createChooser(intent, "分享 PDF")
-                chooser.addFlags(flag_read)
-                chooser.addFlags(flag_task)
-                intent = chooser
+                intent = self._build_chooser(
+                    Intent, intent, autoclass, _jnius_cast, problems)
             context.startActivity(intent)
             self._toast("%s成功，PDF 已保存到 %s" % (label_cn, saved_to))
         except Exception as e:
@@ -875,6 +873,43 @@ class MainScreen(BoxLayout):
             intent.putExtra(Intent.EXTRA_STREAM, uri)
         except Exception as e:
             problems.append("putExtra: %s" % e)
+
+    def _build_chooser(self, Intent, intent, autoclass, cast_fn, problems):
+        """构造 ACTION_SEND 选择器，绕开 createChooser 的 CharSequence 类型坑。
+
+        真机报错（v2.0.1）:
+          called createChooser in android/content/Intent matching your arguments
+          requested: (<Intent>, '分享 PDF'),
+          available: ['(Landroid/content/Intent;Ljava/lang/CharSequence;)...']
+        createChooser 第二个参数声明为 CharSequence，pyjnius 不把 Python str
+        当作该类型，静态方法重载匹配直接失败。
+
+        依次尝试 Java String 对象 → cast(CharSequence) → Python str → null 标题；
+        全失败就退回原始 ACTION_SEND intent —— 系统 ResolverActivity 仍会弹出
+        分享面板，功能不受影响。
+        """
+        titles = []
+        try:
+            String = autoclass("java.lang.String")
+            titles.append(("Java String", String("分享 PDF")))
+            if cast_fn is not None:
+                titles.append(("cast CharSequence",
+                               cast_fn("java.lang.CharSequence",
+                                       String("分享 PDF"))))
+        except Exception as e:
+            problems.append("构造标题: %s" % e)
+        titles.append(("Python str", "分享 PDF"))
+        titles.append(("null", None))
+
+        for label, title in titles:
+            try:
+                chooser = Intent.createChooser(intent, title)
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                return chooser
+            except Exception as e:
+                problems.append("createChooser(%s): %s" % (label, e))
+        return intent
 
     def _desktop_open_pdf(self, mode):
         """电脑调试时的等效行为（无 jnius）。"""
@@ -1276,6 +1311,41 @@ class PillowPackApp(App):
                 check("已授权读取 URI 并写入下载目录",
                       "FLAG_GRANT_READ_URI_PERMISSION" in pdf_src and
                       "resolver.insert" in pdf_src)
+                # 本轮真机报错：createChooser 的 CharSequence 参数类型
+                chooser_fn = next((n for n in ast.walk(tree)
+                                   if isinstance(n, ast.FunctionDef)
+                                   and n.name == "_build_chooser"), None)
+                chooser_src = ast.get_source_segment(src_text, chooser_fn) or ""
+                check("createChooser 有多级候选与不用 chooser 的兜底",
+                      chooser_fn is not None and
+                      "_build_chooser" in pdf_src and
+                      'Intent.createChooser(intent, "分享 PDF")' not in pdf_src and
+                      all(k in chooser_src for k in
+                          ("java.lang.String", "java.lang.CharSequence",
+                           "null", "return intent")))
+                # 6c. 模拟真机 createChooser 全面失败，验证仍能分享
+                class _BadIntent(_FakeJava):
+                    def __getattr__(self, k):
+                        if k == "createChooser":
+                            def boom(*a, **kw):
+                                raise RuntimeError("模拟 CharSequence 类型不匹配")
+                            return boom
+                        return _FakeJava()
+
+                fake2 = types.ModuleType("jnius")
+                fake2.autoclass = lambda name: (
+                    _BadIntent() if name == "android.content.Intent"
+                    else _FakeJava())
+                sys.modules["jnius"] = fake2
+                try:
+                    toasts.clear()
+                    root._open_pdf("share")
+                    check("createChooser 全部失败时分享仍可完成",
+                          any("分享成功" in t for t in toasts) and
+                          not any("调起分享失败" in t for t in toasts),
+                          str(toasts))
+                finally:
+                    sys.modules["jnius"] = fake
             finally:
                 sys.modules.pop("jnius", None)
 
